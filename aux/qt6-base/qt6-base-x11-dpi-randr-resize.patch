@@ -45,7 +45,7 @@ index 4d8e8540..8081079d 100644
  
  static inline bool translate(xcb_connection_t *connection, xcb_window_t child, xcb_window_t parent,
 diff --git a/src/plugins/platforms/xcb/qxcbwindow.cpp b/src/plugins/platforms/xcb/qxcbwindow.cpp
-index 9fbc1543..6ee67afe 100644
+index 9fbc1543..5a9b7005 100644
 --- a/src/plugins/platforms/xcb/qxcbwindow.cpp
 +++ b/src/plugins/platforms/xcb/qxcbwindow.cpp
 @@ -573,12 +573,7 @@ void QXcbWindow::setGeometry(const QRect &rect)
@@ -79,7 +79,7 @@ index 9fbc1543..6ee67afe 100644
  QMargins QXcbWindow::frameMargins() const
  {
      if (m_dirtyFrameMargins) {
-@@ -1818,18 +1823,13 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
+@@ -1818,28 +1823,59 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
      }
  
      const QRect actualGeometry = QRect(pos, QSize(event->width, event->height));
@@ -88,35 +88,69 @@ index 9fbc1543..6ee67afe 100644
 +    if (!screen())
          return;
  
-+    const bool geometryChanged = actualGeometry != geometry();
-     QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
+-    QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++    QXcbScreen *currentScreen = xcbScreen();
++    QXcbScreen *newScreen = QPlatformWindow::parent()
++        ? parentScreen()
++        : static_cast<QXcbScreen *>(screenForGeometry(actualGeometry));
++    if (!newScreen)
++        return;
  
 -    // QPlatformScreen::screen() is updated asynchronously, so we can't compare it
 -    // with the newScreen. Just send the WindowScreenChanged event and QGuiApplication
 -    // will make the comparison later.
 -    QWindowSystemInterface::handleWindowScreenChanged(window(), newScreen->screen());
--
--    if (!qFuzzyCompare(QHighDpiScaling::factor(newScreen), m_sizeHintsScaleFactor))
-+    if (!qFuzzyCompare(QHighDpiScaling::factor(screen()), m_sizeHintsScaleFactor))
++    // Only the RandR DPI property owns the scale which needs the window to be
++    // resized. Keep the stock Qt behavior for explicit per-screen factors,
++    // QT_ENABLE_HIGHDPI_SCALING=0 and servers without the property.
++    const bool platformRescale = !QPlatformWindow::parent()
++        && QHighDpiScaling::isPlatformScreenScaleFactor(currentScreen)
++        && QHighDpiScaling::isPlatformScreenScaleFactor(newScreen)
++        && !qFuzzyCompare(QHighDpiScaling::factor(currentScreen),
++                          QHighDpiScaling::factor(newScreen));
++
++    if (platformRescale) {
++        if (!m_embedded && !wmControlsSize() && QXcbWindow::pointerButtonPressed(connection())) {
++            if (!m_pointerReleaseTimer.isActive())
++                m_pointerReleaseTimer.start(pointerReleasePollIntervalMs, this);
++            QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++        } else if (m_pointerReleaseTimer.isActive()) {
++            QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++        } else {
++            // Store the native geometry before switching so that the rescale
++            // uses this configure rect, then let switchToScreen() report the
++            // final geometry after the screen change.
++            QPlatformWindow::setGeometry(actualGeometry);
++            switchToScreen(newScreen);
++        }
++    } else {
++        // Stock behavior: report the move and the screen change without
++        // requesting a native resize.
++        QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++        QWindowSystemInterface::handleWindowScreenChanged(
++                window(), newScreen->QPlatformScreen::screen());
++    }
+ 
+     if (!qFuzzyCompare(QHighDpiScaling::factor(newScreen), m_sizeHintsScaleFactor))
          propagateSizeHints();
  
      // Send the synthetic expose event on resize only when the window is shrunk,
-@@ -1845,6 +1845,14 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
+     // because the "XCB_GRAVITY_NORTH_WEST" flag doesn't send it automatically.
++    const QSize currentSize = geometry().size();
+     if (!m_oldWindowSize.isEmpty()
+-            && (actualGeometry.width() < m_oldWindowSize.width()
+-                || actualGeometry.height() < m_oldWindowSize.height())) {
+-        QWindowSystemInterface::handleExposeEvent(window(), QRegion(0, 0, actualGeometry.width(), actualGeometry.height()));
++            && (currentSize.width() < m_oldWindowSize.width()
++                || currentSize.height() < m_oldWindowSize.height())) {
++        QWindowSystemInterface::handleExposeEvent(window(), QRegion(0, 0, currentSize.width(), currentSize.height()));
+     }
+-    m_oldWindowSize = actualGeometry.size();
++    m_oldWindowSize = currentSize;
+ 
+     if (connection()->hasXSync() && m_syncState == SyncReceived)
          m_syncState = SyncAndConfigureReceived;
- 
-     m_dirtyFrameMargins = true;
-+
-+    // QPlatformScreen::screen() is updated asynchronously, so we can't compare it
-+    // with the parent screen. Just send the WindowScreenChanged event and QGuiApplication
-+    // will make the comparison later.
-+    if (QPlatformWindow::parent())
-+        QWindowSystemInterface::handleWindowScreenChanged(window(), QPlatformWindow::parent()->screen()->screen());
-+    else if (geometryChanged)
-+        updateScreenAfterMoveResize();
- }
- 
- bool QXcbWindow::isExposed() const
-@@ -2282,6 +2290,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
+@@ -2282,6 +2318,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
              m_windowState = newState;
              if ((m_windowState & Qt::WindowMinimized) && connection()->mouseGrabber() == this)
                  connection()->setMouseGrabber(nullptr);
@@ -125,7 +159,7 @@ index 9fbc1543..6ee67afe 100644
          return;
      } else if (event->atom == atom(QXcbAtom::Atom_NET_FRAME_EXTENTS)) {
 diff --git a/src/plugins/platforms/xcb/qxcbwindow.h b/src/plugins/platforms/xcb/qxcbwindow.h
-index 6644dddc..461ba749 100644
+index 6644dddc..28e5a966 100644
 --- a/src/plugins/platforms/xcb/qxcbwindow.h
 +++ b/src/plugins/platforms/xcb/qxcbwindow.h
 @@ -6,8 +6,10 @@
@@ -139,21 +173,22 @@ index 6644dddc..461ba749 100644
  #include <QtGui/QSurfaceFormat>
  #include <QtGui/QImage>
  
-@@ -161,6 +163,8 @@ public:
+@@ -161,6 +163,10 @@ public:
      int swapInterval() const { return m_swapInterval; }
      void setSwapInterval(int swapInterval) { m_swapInterval = swapInterval; }
  
 +    static void rescale(const QWindowList &windows, qreal oldFactor, qreal newFactor, qxp::function_ref<void()> applyScale);
++    static bool pointerButtonPressed(QXcbConnection *connection);
++    static constexpr int pointerReleasePollIntervalMs = 100;
 +
  public Q_SLOTS:
      void updateSyncRequestCounter();
  
-@@ -172,6 +176,17 @@ protected:
+@@ -172,6 +178,16 @@ protected:
      QXcbScreen *parentScreen();
      QXcbScreen *initialScreen() const;
  
 +    void timerEvent(QTimerEvent *event) override;
-+    void updateScreenAfterMoveResize();
 +    void updateScreen();
 +    void switchToScreen(QXcbScreen *screen);
 +    bool staysOnScaleAfterRescale(const QXcbScreen *screen) const;
@@ -166,7 +201,7 @@ index 6644dddc..461ba749 100644
      void setNetWmState(bool set, xcb_atom_t one, xcb_atom_t two = 0);
      void setNetWmState(Qt::WindowFlags flags);
      void setNetWmState(Qt::WindowStates state);
-@@ -259,6 +274,7 @@ protected:
+@@ -259,6 +275,7 @@ protected:
      int m_swapInterval = -1;
  
      qreal m_sizeHintsScaleFactor = 1.0;
@@ -176,10 +211,10 @@ index 6644dddc..461ba749 100644
  
 diff --git a/src/plugins/platforms/xcb/qxcbwindow_scale.cpp b/src/plugins/platforms/xcb/qxcbwindow_scale.cpp
 new file mode 100644
-index 00000000..60ed4216
+index 00000000..5790f238
 --- /dev/null
 +++ b/src/plugins/platforms/xcb/qxcbwindow_scale.cpp
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,156 @@
 +// SPDX-License-Identifier: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
 +#include "qxcbwindow.h"
@@ -194,31 +229,14 @@ index 00000000..60ed4216
 +
 +QT_BEGIN_NAMESPACE
 +
-+using namespace std::chrono_literals;
-+
-+static constexpr auto pointerReleasePollInterval = 100ms;
-+
-+namespace {
-+
-+struct PointerState
-+{
-+    QXcbScreen *screen = nullptr;
-+    bool buttonPressed = false;
-+};
-+
-+PointerState queryPointerState(QXcbConnection *connection)
++bool QXcbWindow::pointerButtonPressed(QXcbConnection *connection)
 +{
 +    QXcbVirtualDesktop *virtualDesktop = nullptr;
 +    QPoint pos;
 +    int mask = 0;
 +    QXcbCursor::queryPointer(connection, &virtualDesktop, &pos, &mask);
 +
-+    return {
-+        virtualDesktop ? virtualDesktop->screenAt(pos) : nullptr,
-+        (mask & (XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3)) != 0,
-+    };
-+}
-+
++    return (mask & (XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3)) != 0;
 +}
 +
 +void QXcbWindow::rescale(const QWindowList &windows, qreal oldFactor, qreal newFactor, qxp::function_ref<void()> applyScale)
@@ -261,26 +279,15 @@ index 00000000..60ed4216
 +        return;
 +    }
 +
-+    const PointerState pointer = queryPointerState(connection());
-+    if (pointer.buttonPressed)
++    if (pointerButtonPressed(connection()))
 +        return;
 +
 +    m_pointerReleaseTimer.stop();
-+    if (pointer.screen && !wmControlsSize())
-+        switchToScreen(pointer.screen);
-+    else
-+        updateScreen();
-+}
 +
-+void QXcbWindow::updateScreenAfterMoveResize()
-+{
-+    if (m_pointerReleaseTimer.isActive())
-+        return;
-+
-+    if (!m_embedded && !wmControlsSize() && queryPointerState(connection()).buttonPressed)
-+        m_pointerReleaseTimer.start(pointerReleasePollInterval, this);
-+    else
-+        updateScreen();
++    // Pick the screen from the window geometry, not from the pointer. A window
++    // can straddle the boundary while its resize edge is released on the other
++    // monitor.
++    updateScreen();
 +}
 +
 +void QXcbWindow::updateScreen()
@@ -306,6 +313,12 @@ index 00000000..60ed4216
 +        QWindowSystemInterface::handleWindowScreenChanged<QWindowSystemInterface::SynchronousDelivery>(
 +                window(), screen->QPlatformScreen::screen());
 +    });
++
++    // The synchronous screen change converts the current geometry using the new
++    // screen, while configure events queued earlier used the old screen's
++    // origin. Report the final geometry again so those stale events cannot
++    // overwrite the last reported position.
++    QWindowSystemInterface::handleGeometryChange(window(), geometry());
 +}
 +
 +bool QXcbWindow::staysOnScaleAfterRescale(const QXcbScreen *screen) const

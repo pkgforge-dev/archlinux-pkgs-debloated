@@ -1,11 +1,19 @@
 diff --git a/docs/reference/gtk/x11.md b/docs/reference/gtk/x11.md
-index 55b6b86..5a438ec 100644
+index 55b6b86..d0747b5 100644
 --- a/docs/reference/gtk/x11.md
 +++ b/docs/reference/gtk/x11.md
-@@ -40,13 +40,16 @@ interface, it is not applied to font sizes a second time.
- Values below 96 are treated as 96. If `GDK_SCALE` is set, it is used for
- all monitors and `Xft.dpi` only scales fonts.
+@@ -32,21 +32,22 @@ output. The property is a 32-bit `INTEGER` or `CARDINAL`, where 96 means
+ a scale of 1 and 144 means a scale of 1.5. Windows use the scale of the
+ monitor they are mostly on and follow changes to the property at runtime.
  
+-Monitors without the property use `Xft.dpi` divided by 96, multiplied by
+-the `Gdk/WindowScalingFactor` XSETTING. `Xft.dpi` is taken from the
+-`Xft/DPI` XSETTING or the `Xft.dpi` X resource. Since it scales the whole
+-interface, it is not applied to font sizes a second time.
+-
+-Values below 96 are treated as 96. If `GDK_SCALE` is set, it is used for
+-all monitors and `Xft.dpi` only scales fonts.
+-
 -When the scale of a shown window changes, the window keeps its size in
 -device pixels and its size in application pixels changes instead, so it
 -doesn't move to another monitor because of the new scale. The minimum size
@@ -13,16 +21,22 @@ index 55b6b86..5a438ec 100644
 -change with the scale, so at higher scales a window can be smaller than its
 -content needs, which then gets cut off. Windows that can't be resized keep
 -their size in application pixels.
-+When the scale of a window changes, the window is resized so it keeps its
-+size in application pixels, unless the window manager controls its size,
-+for example when it's maximized or fullscreen. A window only switches to
-+the scale of the monitor it's mostly on if it's still mostly on that
-+monitor after the resize.
++Monitors without the property keep the integer surface scale from
++`GDK_SCALE` or the `Gdk/WindowScalingFactor` XSETTING (1 by default).
++`Xft.dpi` continues to scale fonts as before and is not used as a surface
++scale. Values below 96 are treated as 96.
++
++If `GDK_SCALE` is set, it is used for all monitors and the DPI property is
++ignored. Otherwise, when the scale of a window changes, the window is
++resized so it keeps its size in application pixels, unless the window
++manager controls its size, for example when it's maximized or fullscreen.
++A window only switches to the scale of the monitor it's mostly on if it's
++still mostly on that monitor after the resize.
 +
 +While the window is moved or resized with the pointer, its scale doesn't
 +change, since window managers can't be relied on to handle the window
 +resizing itself during the move. Once the pointer button is released, the
-+window switches to the scale of the monitor the pointer is on.
++window switches to the scale of the monitor it's mostly on.
  
  ## X11-specific APIs
  
@@ -89,7 +103,7 @@ index 99112d2..26b2b48 100644
        break;
  
 diff --git a/gdk/x11/gdksurface-x11.c b/gdk/x11/gdksurface-x11.c
-index 212ef0e..1487d52 100644
+index 212ef0e..50eccca 100644
 --- a/gdk/x11/gdksurface-x11.c
 +++ b/gdk/x11/gdksurface-x11.c
 @@ -194,12 +194,16 @@ gdk_x11_surface_update_size (GdkX11Surface     *self,
@@ -212,7 +226,28 @@ index 212ef0e..1487d52 100644
    keep_device_size = keeps_device_size_on_rescale (surface);
    if (keep_device_size)
      {
-@@ -2213,7 +2184,7 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
+@@ -2112,6 +2083,20 @@ gdk_x11_surface_set_scale (GdkSurface        *surface,
+   if (!gdk_x11_surface_update_size (impl, width, height, scale))
+     return;
+ 
++  /* A configure event may have been queued with the old scale. Its cached
++   * logical size would otherwise survive even when the device size does not
++   * change and no further configure event is generated. */
++  if (impl->next_layout.configure_pending &&
++      impl->device_geometry.width > 0 &&
++      impl->device_geometry.height > 0)
++    {
++      impl->next_layout.configured_width =
++        gdk_x11_scale_size_from_device (scale, impl->device_geometry.width);
++      impl->next_layout.configured_height =
++        gdk_x11_scale_size_from_device (scale, impl->device_geometry.height);
++      impl->next_layout.surface_geometry_dirty = TRUE;
++    }
++
+   toplevel = _gdk_x11_surface_get_toplevel (surface);
+   if (toplevel)
+     {
+@@ -2213,7 +2198,7 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
    GdkX11Surface *impl = GDK_X11_SURFACE (surface);
    GdkX11Monitor *monitor;
  
@@ -221,26 +256,25 @@ index 212ef0e..1487d52 100644
      return;
  
    monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
-@@ -2228,6 +2199,119 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
+@@ -2228,6 +2213,112 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
    gdk_x11_surface_set_scale (surface, &monitor->scale);
  }
  
 +#define INTERACTIVE_MOVE_RESIZE_POLL_INTERVAL_MS 100
 +
 +static gboolean
-+query_pointer_button_pressed (GdkSurface *surface,
-+                              int        *root_x,
-+                              int        *root_y)
++query_pointer_button_pressed (GdkSurface *surface)
 +{
 +  Window root;
 +  Window child;
++  int root_x, root_y;
 +  int win_x, win_y;
 +  unsigned int mask;
 +
 +  XQueryPointer (GDK_SURFACE_XDISPLAY (surface),
 +                 GDK_SURFACE_XROOTWIN (surface),
 +                 &root, &child,
-+                 root_x, root_y,
++                 &root_x, &root_y,
 +                 &win_x, &win_y,
 +                 &mask);
 +
@@ -252,21 +286,16 @@ index 212ef0e..1487d52 100644
 +{
 +  GdkSurface *surface = user_data;
 +  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
-+  GdkX11Monitor *monitor;
-+  int root_x, root_y;
 +
-+  if (query_pointer_button_pressed (surface, &root_x, &root_y))
++  if (query_pointer_button_pressed (surface))
 +    return G_SOURCE_CONTINUE;
 +
 +  impl->interactive_move_resize_poll_id = 0;
 +
-+  monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
-+                                                        &(GdkRectangle) { root_x, root_y, 1, 1 },
-+                                                        gdk_x11_monitor_get_device_geometry);
-+  if (monitor != NULL && !wm_controls_size (surface))
-+    gdk_x11_surface_set_scale (surface, &monitor->scale);
-+  else
-+    gdk_x11_surface_update_scale (surface);
++  /* Select the monitor from the window geometry, not from the pointer. A
++   * window can straddle the boundary while its resize edge is released on
++   * the other monitor. */
++  gdk_x11_surface_update_scale (surface);
 +
 +  return G_SOURCE_REMOVE;
 +}
@@ -275,12 +304,11 @@ index 212ef0e..1487d52 100644
 +update_scale_after_move_resize (GdkSurface *surface)
 +{
 +  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
-+  int root_x, root_y;
 +
 +  if (!GDK_IS_TOPLEVEL (surface) || !impl->viewable || impl->interactive_move_resize_poll_id != 0)
 +    return;
 +
-+  if (wm_controls_size (surface) || !query_pointer_button_pressed (surface, &root_x, &root_y))
++  if (wm_controls_size (surface) || !query_pointer_button_pressed (surface))
 +    {
 +      gdk_x11_surface_update_scale (surface);
 +      return;
@@ -341,7 +369,7 @@ index 212ef0e..1487d52 100644
  void
  gdk_x11_surface_set_viewable (GdkSurface *surface,
                                gboolean    viewable)
-@@ -2237,13 +2321,18 @@ gdk_x11_surface_set_viewable (GdkSurface *surface,
+@@ -2237,13 +2328,18 @@ gdk_x11_surface_set_viewable (GdkSurface *surface,
  
    impl->viewable = viewable;
  
@@ -362,7 +390,7 @@ index 212ef0e..1487d52 100644
  }
  
  void
-@@ -2667,16 +2756,8 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
+@@ -2667,16 +2763,8 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
    if (geom_mask & GDK_HINT_MIN_SIZE)
      {
        size_hints.flags |= PMinSize;

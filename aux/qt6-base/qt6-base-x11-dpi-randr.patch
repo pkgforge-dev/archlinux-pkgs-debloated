@@ -12,7 +12,7 @@ index fec2e580..6bfdf9ca 100644
      resetCachedDevicePixelRatio();
  }
 diff --git a/src/gui/kernel/qhighdpiscaling.cpp b/src/gui/kernel/qhighdpiscaling.cpp
-index 15a9afa3..257428a0 100644
+index 15a9afa3..426041bc 100644
 --- a/src/gui/kernel/qhighdpiscaling.cpp
 +++ b/src/gui/kernel/qhighdpiscaling.cpp
 @@ -233,7 +233,7 @@ bool QHighDpiScaling::m_active = false; //"overall active" - is there any scale
@@ -39,30 +39,72 @@ index 15a9afa3..257428a0 100644
  QDpi QHighDpiScaling::effectiveLogicalDpi(const QPlatformScreen *screen, qreal rawFactor, qreal roundedFactor)
  {
      // Apply DPI adjustment policy, if needed. If enabled this will change the
-@@ -502,6 +510,13 @@ void QHighDpiScaling::updateHighDpiScaling()
+@@ -547,6 +555,21 @@ void QHighDpiScaling::setGlobalFactor(qreal factor)
+ 
+ static const char scaleFactorProperty[] = "_q_scaleFactor";
+ 
++bool QHighDpiScaling::isPlatformScreenScaleFactor(const QPlatformScreen *screen)
++{
++    if (!m_usePlatformPluginDpi || !screen || !screen->highDpiScaleFactor().has_value())
++        return false;
++
++    if (QScreen *qScreen = screen->screen()) {
++        bool screenPropertyUsed = false;
++        qScreen->property(scaleFactorProperty).toReal(&screenPropertyUsed);
++        if (screenPropertyUsed)
++            return false;
++    }
++
++    return !m_namedScreenScaleFactors.contains(screen->name());
++}
++
+ /*
+     Sets a per-screen scale factor.
+ */
+@@ -598,8 +621,9 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
+ 
+     // Unlike the other code where factors are combined by multiplication,
+     // factors from QT_SCREEN_SCALE_FACTORS takes precedence over the factor
+-    // computed from platform plugin DPI. The rationale is that the user is
+-    // setting the factor to override erroneous DPI values.
++    // computed from platform plugin DPI, including the RandR DPI property.
++    // The rationale is that the user is setting the factor to override
++    // erroneous DPI values.
+     bool screenPropertyUsed = false;
+     if (m_screenFactorSet) {
+         // Check if there is a factor set on the screen object or associated
+@@ -618,8 +642,12 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
          }
      }
  
-+    if (!m_screenFactorSet) {
-+        const auto screens = QGuiApplication::screens();
-+        m_screenFactorSet = std::any_of(screens.cbegin(), screens.cend(), [](const QScreen *screen) {
-+            return !qFuzzyCompare(platformScreenFactor(screen->handle()).value_or(qreal(1)), qreal(1));
-+        });
+-    if (!screenPropertyUsed && m_usePlatformPluginDpi)
+-        factor = roundScaleFactor(rawScaleFactor(screen));
++    if (!screenPropertyUsed && m_usePlatformPluginDpi) {
++        if (const std::optional<qreal> platformFactor = platformScreenFactor(screen))
++            factor = *platformFactor;
++        else
++            factor = roundScaleFactor(rawScaleFactor(screen));
 +    }
-+
-     // Check if any screens (now) has a scale factor != 1 and set
-     // m_platformPluginDpiScalingActive if so.
-     if (m_usePlatformPluginDpi && !m_platformPluginDpiScalingActive ) {
-@@ -596,6 +611,9 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
-     if (!screen)
-         return factor;
  
-+    if (const std::optional<qreal> platformFactor = platformScreenFactor(screen))
-+        return *platformFactor;
+     return factor;
+ }
+diff --git a/src/gui/kernel/qhighdpiscaling_p.h b/src/gui/kernel/qhighdpiscaling_p.h
+index 938f682d..29b473ec 100644
+--- a/src/gui/kernel/qhighdpiscaling_p.h
++++ b/src/gui/kernel/qhighdpiscaling_p.h
+@@ -61,6 +61,12 @@ public:
+ 
+     static bool isActive() { return m_active; }
+ 
++    // True when the effective scale of the screen comes from the platform
++    // plugin's DPI (the RandR DPI property), and high-DPI scaling is enabled.
++    // Explicit per-screen factors and QT_ENABLE_HIGHDPI_SCALING=0 take
++    // precedence, so platform-specific window rescaling must stay disabled.
++    static bool isPlatformScreenScaleFactor(const QPlatformScreen *screen);
 +
-     // Unlike the other code where factors are combined by multiplication,
-     // factors from QT_SCREEN_SCALE_FACTORS takes precedence over the factor
-     // computed from platform plugin DPI. The rationale is that the user is
+     struct Point {
+         enum Kind {
+             Invalid,
 diff --git a/src/gui/kernel/qplatformscreen.cpp b/src/gui/kernel/qplatformscreen.cpp
 index da1ca285..55d855f8 100644
 --- a/src/gui/kernel/qplatformscreen.cpp
