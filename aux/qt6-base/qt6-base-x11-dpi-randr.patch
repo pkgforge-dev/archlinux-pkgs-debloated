@@ -12,7 +12,7 @@ index fec2e580..6bfdf9ca 100644
      resetCachedDevicePixelRatio();
  }
 diff --git a/src/gui/kernel/qhighdpiscaling.cpp b/src/gui/kernel/qhighdpiscaling.cpp
-index 15a9afa3..426041bc 100644
+index 15a9afa3..e0e0e14b 100644
 --- a/src/gui/kernel/qhighdpiscaling.cpp
 +++ b/src/gui/kernel/qhighdpiscaling.cpp
 @@ -233,7 +233,7 @@ bool QHighDpiScaling::m_active = false; //"overall active" - is there any scale
@@ -39,7 +39,27 @@ index 15a9afa3..426041bc 100644
  QDpi QHighDpiScaling::effectiveLogicalDpi(const QPlatformScreen *screen, qreal rawFactor, qreal roundedFactor)
  {
      // Apply DPI adjustment policy, if needed. If enabled this will change the
-@@ -547,6 +555,21 @@ void QHighDpiScaling::setGlobalFactor(qreal factor)
+@@ -502,13 +510,15 @@ void QHighDpiScaling::updateHighDpiScaling()
+         }
+     }
+ 
+-    // Check if any screens (now) has a scale factor != 1 and set
+-    // m_platformPluginDpiScalingActive if so.
+-    if (m_usePlatformPluginDpi && !m_platformPluginDpiScalingActive ) {
++    // Recompute instead of latching: the RandR DPI property can be withdrawn
++    // (output unplugged, property deleted, compositor restarted), and a latched
++    // flag would keep scaling active with a factor nothing publishes any more.
++    m_platformPluginDpiScalingActive = false;
++    if (m_usePlatformPluginDpi) {
+         const auto screens = QGuiApplication::screens();
+         for (QScreen *screen : screens) {
+             if (!qFuzzyCompare(screenSubfactor(screen->handle()), qreal(1))) {
+-                m_platformPluginDpiScalingActive  = true;
++                m_platformPluginDpiScalingActive = true;
+                 break;
+             }
+         }
+@@ -547,6 +557,21 @@ void QHighDpiScaling::setGlobalFactor(qreal factor)
  
  static const char scaleFactorProperty[] = "_q_scaleFactor";
  
@@ -61,7 +81,7 @@ index 15a9afa3..426041bc 100644
  /*
      Sets a per-screen scale factor.
  */
-@@ -598,8 +621,9 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
+@@ -598,8 +623,9 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
  
      // Unlike the other code where factors are combined by multiplication,
      // factors from QT_SCREEN_SCALE_FACTORS takes precedence over the factor
@@ -73,7 +93,7 @@ index 15a9afa3..426041bc 100644
      bool screenPropertyUsed = false;
      if (m_screenFactorSet) {
          // Check if there is a factor set on the screen object or associated
-@@ -618,8 +642,12 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
+@@ -618,8 +644,12 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
          }
      }
  
