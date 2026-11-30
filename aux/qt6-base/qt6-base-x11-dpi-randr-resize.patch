@@ -45,7 +45,7 @@ index 4d8e8540..8081079d 100644
  
  static inline bool translate(xcb_connection_t *connection, xcb_window_t child, xcb_window_t parent,
 diff --git a/src/plugins/platforms/xcb/qxcbwindow.cpp b/src/plugins/platforms/xcb/qxcbwindow.cpp
-index 9fbc1543..5a9b7005 100644
+index 9fbc1543..e24706cf 100644
 --- a/src/plugins/platforms/xcb/qxcbwindow.cpp
 +++ b/src/plugins/platforms/xcb/qxcbwindow.cpp
 @@ -573,12 +573,7 @@ void QXcbWindow::setGeometry(const QRect &rect)
@@ -79,7 +79,7 @@ index 9fbc1543..5a9b7005 100644
  QMargins QXcbWindow::frameMargins() const
  {
      if (m_dirtyFrameMargins) {
-@@ -1818,28 +1823,59 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
+@@ -1818,28 +1823,72 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
      }
  
      const QRect actualGeometry = QRect(pos, QSize(event->width, event->height));
@@ -121,7 +121,20 @@ index 9fbc1543..5a9b7005 100644
 +            // uses this configure rect, then let switchToScreen() report the
 +            // final geometry after the screen change.
 +            QPlatformWindow::setGeometry(actualGeometry);
-+            switchToScreen(newScreen);
++
++            QPointer<QXcbWindow> self(this);
++            if (staysOnScaleAfterRescale(newScreen)) {
++                switchToScreen(newScreen);
++                // A synchronous screenChanged handler can destroy this window.
++                if (!self)
++                    return;
++            } else {
++                // Resizing would put the window back on the old scale. Keep
++                // the stock event path instead of alternating between sizes.
++                QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++                QWindowSystemInterface::handleWindowScreenChanged(
++                        window(), newScreen->QPlatformScreen::screen());
++            }
 +        }
 +    } else {
 +        // Stock behavior: report the move and the screen change without
@@ -150,7 +163,7 @@ index 9fbc1543..5a9b7005 100644
  
      if (connection()->hasXSync() && m_syncState == SyncReceived)
          m_syncState = SyncAndConfigureReceived;
-@@ -2282,6 +2318,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
+@@ -2282,6 +2331,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
              m_windowState = newState;
              if ((m_windowState & Qt::WindowMinimized) && connection()->mouseGrabber() == this)
                  connection()->setMouseGrabber(nullptr);
@@ -211,10 +224,10 @@ index 6644dddc..28e5a966 100644
  
 diff --git a/src/plugins/platforms/xcb/qxcbwindow_scale.cpp b/src/plugins/platforms/xcb/qxcbwindow_scale.cpp
 new file mode 100644
-index 00000000..5790f238
+index 00000000..2e858e37
 --- /dev/null
 +++ b/src/plugins/platforms/xcb/qxcbwindow_scale.cpp
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,167 @@
 +// SPDX-License-Identifier: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
 +#include "qxcbwindow.h"
@@ -305,14 +318,25 @@ index 00000000..5790f238
 +    if (screen == xcbScreen())
 +        return;
 +
++    // This is the shared entry point for configure, window-state and delayed
++    // release handling. Never resize unless both screens use the RandR factor.
++    if (!QHighDpiScaling::isPlatformScreenScaleFactor(xcbScreen()) ||
++        !QHighDpiScaling::isPlatformScreenScaleFactor(screen))
++        return;
++
 +    QWindowList windows = window()->findChildren<QWindow *>();
 +    windows.removeIf([](const QWindow *child) { return child->isTopLevel(); });
 +    windows.prepend(window());
 +
++    QPointer<QXcbWindow> self(this);
 +    rescale(windows, QHighDpiScaling::factor(window()), QHighDpiScaling::factor(screen), [this, screen] {
 +        QWindowSystemInterface::handleWindowScreenChanged<QWindowSystemInterface::SynchronousDelivery>(
 +                window(), screen->QPlatformScreen::screen());
 +    });
++
++    // A synchronous screenChanged handler can destroy the platform window.
++    if (!self)
++        return;
 +
 +    // The synchronous screen change converts the current geometry using the new
 +    // screen, while configure events queued earlier used the old screen's

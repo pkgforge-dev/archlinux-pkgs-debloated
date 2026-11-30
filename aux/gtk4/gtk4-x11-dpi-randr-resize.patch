@@ -103,7 +103,7 @@ index 99112d2..26b2b48 100644
        break;
  
 diff --git a/gdk/x11/gdksurface-x11.c b/gdk/x11/gdksurface-x11.c
-index 212ef0e..50eccca 100644
+index 212ef0e..c5827e9 100644
 --- a/gdk/x11/gdksurface-x11.c
 +++ b/gdk/x11/gdksurface-x11.c
 @@ -194,12 +194,16 @@ gdk_x11_surface_update_size (GdkX11Surface     *self,
@@ -256,7 +256,7 @@ index 212ef0e..50eccca 100644
      return;
  
    monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
-@@ -2228,6 +2213,112 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
+@@ -2228,6 +2213,132 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
    gdk_x11_surface_set_scale (surface, &monitor->scale);
  }
  
@@ -300,12 +300,32 @@ index 212ef0e..50eccca 100644
 +  return G_SOURCE_REMOVE;
 +}
 +
++static gboolean
++surface_scale_transition_pending (GdkSurface *surface)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  GdkX11Monitor *monitor;
++
++  if (!GDK_IS_TOPLEVEL (surface) || !impl->viewable)
++    return FALSE;
++
++  monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
++                                                        &impl->device_geometry,
++                                                        gdk_x11_monitor_get_device_geometry);
++  return monitor != NULL && !gdk_x11_scale_equal (&monitor->scale, &impl->scale);
++}
++
 +static void
 +update_scale_after_move_resize (GdkSurface *surface)
 +{
 +  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
 +
 +  if (!GDK_IS_TOPLEVEL (surface) || !impl->viewable || impl->interactive_move_resize_poll_id != 0)
++    return;
++
++  /* Do not add a synchronous pointer query to ordinary configure handling
++   * when there is no scale change to wait for. */
++  if (!surface_scale_transition_pending (surface))
 +    return;
 +
 +  if (wm_controls_size (surface) || !query_pointer_button_pressed (surface))
@@ -369,7 +389,7 @@ index 212ef0e..50eccca 100644
  void
  gdk_x11_surface_set_viewable (GdkSurface *surface,
                                gboolean    viewable)
-@@ -2237,13 +2328,18 @@ gdk_x11_surface_set_viewable (GdkSurface *surface,
+@@ -2237,13 +2348,18 @@ gdk_x11_surface_set_viewable (GdkSurface *surface,
  
    impl->viewable = viewable;
  
@@ -390,7 +410,7 @@ index 212ef0e..50eccca 100644
  }
  
  void
-@@ -2667,16 +2763,8 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
+@@ -2667,16 +2783,8 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
    if (geom_mask & GDK_HINT_MIN_SIZE)
      {
        size_hints.flags |= PMinSize;

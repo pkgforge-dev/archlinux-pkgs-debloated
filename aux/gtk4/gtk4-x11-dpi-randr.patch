@@ -599,10 +599,10 @@ index cdcce2a..6530c89 100644
  
    *n_rects = n;
 diff --git a/gdk/x11/gdkmonitor-x11.c b/gdk/x11/gdkmonitor-x11.c
-index 2b33951..c827e4a 100644
+index 2b33951..a130158 100644
 --- a/gdk/x11/gdkmonitor-x11.c
 +++ b/gdk/x11/gdkmonitor-x11.c
-@@ -75,18 +75,47 @@ gdk_monitor_has_fullscreen_window (GdkMonitor *monitor)
+@@ -75,18 +75,52 @@ gdk_monitor_has_fullscreen_window (GdkMonitor *monitor)
   *
   * Deprecated: 4.18
   */
@@ -629,24 +629,29 @@ index 2b33951..c827e4a 100644
  {
 -  GdkX11Screen *screen = GDK_X11_DISPLAY (monitor->display)->screen;
 +  GdkX11Monitor *x11_monitor = GDK_X11_MONITOR (monitor);
-+  GdkRectangle workarea;
-+
++  GdkX11Screen *screen = GDK_X11_DISPLAY (GDK_MONITOR (monitor)->display)->screen;
+   GdkRectangle workarea;
+ 
+-  gdk_monitor_get_geometry (monitor, dest);
 +  gdk_x11_monitor_get_device_workarea (x11_monitor, &workarea);
-+  gdk_x11_monitor_device_rect_to_logical (x11_monitor, &workarea, dest);
-+}
 +
++  if (screen->has_per_monitor_scale)
++    gdk_x11_monitor_device_rect_to_logical (x11_monitor, &workarea, dest);
++  else
++    gdk_x11_scale_rect_from_device (&x11_monitor->scale, &workarea, dest);
++}
+ 
+-  if (_gdk_x11_screen_get_monitor_work_area (screen, monitor, &workarea))
 +void
 +gdk_x11_monitor_get_device_workarea (GdkX11Monitor *monitor,
 +                                     GdkRectangle  *dest)
 +{
 +  GdkDisplay *display = GDK_MONITOR (monitor)->display;
 +  GdkX11Screen *screen = GDK_X11_DISPLAY (display)->screen;
-   GdkRectangle workarea;
- 
--  gdk_monitor_get_geometry (monitor, dest);
++  GdkRectangle workarea;
++
 +  *dest = monitor->device_geometry;
- 
--  if (_gdk_x11_screen_get_monitor_work_area (screen, monitor, &workarea))
++
 +  if (_gdk_x11_screen_get_monitor_device_work_area (screen, monitor, &workarea))
      {
 -      if (!gdk_monitor_has_fullscreen_window (monitor))
@@ -654,7 +659,7 @@ index 2b33951..c827e4a 100644
          *dest = workarea;
      }
    else
-@@ -97,16 +126,69 @@ gdk_x11_monitor_get_workarea (GdkMonitor   *monitor,
+@@ -97,16 +131,69 @@ gdk_x11_monitor_get_workarea (GdkMonitor   *monitor,
         * but the primary monitor. Since that is where the 'desktop
         * chrome' usually lives, this works ok in practice.
         */
@@ -895,7 +900,7 @@ index 0000000..9706940
 +  rect->y = y;
 +}
 diff --git a/gdk/x11/gdkscreen-x11.c b/gdk/x11/gdkscreen-x11.c
-index 8251133..d64bedd 100644
+index 8251133..7cd425f 100644
 --- a/gdk/x11/gdkscreen-x11.c
 +++ b/gdk/x11/gdkscreen-x11.c
 @@ -180,9 +180,9 @@ get_current_desktop (GdkX11Screen *screen)
@@ -1142,7 +1147,7 @@ index 8251133..d64bedd 100644
  
    x11_display->primary_monitor = 0;
  
-@@ -886,12 +942,148 @@ init_no_multihead (GdkX11Screen *x11_screen)
+@@ -886,12 +942,189 @@ init_no_multihead (GdkX11Screen *x11_screen)
      }
  }
  
@@ -1194,6 +1199,47 @@ index 8251133..d64bedd 100644
 +
 +  if (n == 0)
 +    return;
++
++  x11_screen->has_per_monitor_scale = FALSE;
++
++  /* A uniform scale can be applied to the whole screen exactly like stock
++   * GTK does. This also covers GDK_SCALE and XSETTINGS window scaling, where
++   * the logical position must be the device position divided by the scale. */
++  {
++    GdkX11Scale common_scale = GDK_X11_SCALE_INIT_INT (1);
++    gboolean same_scale = TRUE;
++
++    for (i = 0; i < n; i++)
++      {
++        GdkX11Monitor *monitor = g_list_model_get_item (monitors, i);
++
++        if (i == 0)
++          common_scale = monitor->scale;
++        else if (!gdk_x11_scale_equal (&common_scale, &monitor->scale))
++          same_scale = FALSE;
++
++        g_object_unref (monitor);
++      }
++
++    if (same_scale)
++      {
++        for (i = 0; i < n; i++)
++          {
++            GdkX11Monitor *monitor = g_list_model_get_item (monitors, i);
++            GdkRectangle geometry;
++
++            gdk_x11_scale_rect_from_device (&common_scale,
++                                            &monitor->device_geometry,
++                                            &geometry);
++            gdk_monitor_set_geometry (GDK_MONITOR (monitor), &geometry);
++            g_object_unref (monitor);
++          }
++
++        return;
++      }
++  }
++
++  x11_screen->has_per_monitor_scale = TRUE;
 +
 +  items = g_new0 (GdkX11Monitor *, n);
 +  rects = g_new0 (GdkRectangle, n);
@@ -1291,7 +1337,7 @@ index 8251133..d64bedd 100644
  }
  
  GdkX11Screen *
-@@ -924,6 +1116,8 @@ _gdk_x11_screen_new (GdkDisplay *display,
+@@ -924,6 +1157,8 @@ _gdk_x11_screen_new (GdkDisplay *display,
    else
      x11_screen->surface_scale = 1;
  
@@ -1300,7 +1346,7 @@ index 8251133..d64bedd 100644
    init_randr_support (x11_screen);
    init_multihead (x11_screen);
  
-@@ -932,34 +1126,20 @@ _gdk_x11_screen_new (GdkDisplay *display,
+@@ -932,34 +1167,20 @@ _gdk_x11_screen_new (GdkDisplay *display,
  
  void
  _gdk_x11_screen_set_surface_scale (GdkX11Screen *x11_screen,
@@ -1344,7 +1390,7 @@ index 8251133..d64bedd 100644
  
    /* We re-read the monitor sizes so we can apply the new scale */
    process_monitors_change (x11_screen);
-@@ -988,7 +1168,12 @@ init_randr_support (GdkX11Screen *x11_screen)
+@@ -988,7 +1209,12 @@ init_randr_support (GdkX11Screen *x11_screen)
  static void
  process_monitors_change (GdkX11Screen *screen)
  {
@@ -1358,7 +1404,7 @@ index 8251133..d64bedd 100644
  
  void
 diff --git a/gdk/x11/gdkscreen-x11.h b/gdk/x11/gdkscreen-x11.h
-index d6debc0..8972666 100644
+index d6debc0..5de31f6 100644
 --- a/gdk/x11/gdkscreen-x11.h
 +++ b/gdk/x11/gdkscreen-x11.h
 @@ -25,6 +25,9 @@
@@ -1371,15 +1417,16 @@ index d6debc0..8972666 100644
  G_BEGIN_DECLS
  
  struct _GdkX11Screen
-@@ -39,6 +42,7 @@ struct _GdkX11Screen
+@@ -39,6 +42,8 @@ struct _GdkX11Screen
  
    int surface_scale;
    gboolean fixed_surface_scale;
 +  GdkX11Scale default_scale;
++  gboolean has_per_monitor_scale;
  
    /* Xft resources for the display, used for default values for
     * the Xft/ XSETTINGS
-@@ -91,11 +95,12 @@ void _gdk_x11_screen_get_edge_monitors      (GdkX11Screen *screen,
+@@ -91,11 +96,12 @@ void _gdk_x11_screen_get_edge_monitors      (GdkX11Screen *screen,
                                               int          *left,
                                               int          *right);
  void _gdk_x11_screen_set_surface_scale      (GdkX11Screen *x11_screen,
