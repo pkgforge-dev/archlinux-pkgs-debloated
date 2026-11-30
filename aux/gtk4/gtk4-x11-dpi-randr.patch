@@ -599,7 +599,7 @@ index cdcce2a..6530c89 100644
  
    *n_rects = n;
 diff --git a/gdk/x11/gdkmonitor-x11.c b/gdk/x11/gdkmonitor-x11.c
-index 2b33951..f5cf901 100644
+index 2b33951..c827e4a 100644
 --- a/gdk/x11/gdkmonitor-x11.c
 +++ b/gdk/x11/gdkmonitor-x11.c
 @@ -75,18 +75,47 @@ gdk_monitor_has_fullscreen_window (GdkMonitor *monitor)
@@ -629,24 +629,24 @@ index 2b33951..f5cf901 100644
  {
 -  GdkX11Screen *screen = GDK_X11_DISPLAY (monitor->display)->screen;
 +  GdkX11Monitor *x11_monitor = GDK_X11_MONITOR (monitor);
-   GdkRectangle workarea;
- 
--  gdk_monitor_get_geometry (monitor, dest);
++  GdkRectangle workarea;
++
 +  gdk_x11_monitor_get_device_workarea (x11_monitor, &workarea);
 +  gdk_x11_monitor_device_rect_to_logical (x11_monitor, &workarea, dest);
 +}
- 
--  if (_gdk_x11_screen_get_monitor_work_area (screen, monitor, &workarea))
++
 +void
 +gdk_x11_monitor_get_device_workarea (GdkX11Monitor *monitor,
 +                                     GdkRectangle  *dest)
 +{
 +  GdkDisplay *display = GDK_MONITOR (monitor)->display;
 +  GdkX11Screen *screen = GDK_X11_DISPLAY (display)->screen;
-+  GdkRectangle workarea;
-+
+   GdkRectangle workarea;
+ 
+-  gdk_monitor_get_geometry (monitor, dest);
 +  *dest = monitor->device_geometry;
-+
+ 
+-  if (_gdk_x11_screen_get_monitor_work_area (screen, monitor, &workarea))
 +  if (_gdk_x11_screen_get_monitor_device_work_area (screen, monitor, &workarea))
      {
 -      if (!gdk_monitor_has_fullscreen_window (monitor))
@@ -683,13 +683,13 @@ index 2b33951..f5cf901 100644
 +                                     const GdkRectangle *geometry,
 +                                     const GdkX11Scale  *scale)
 +{
-+  GdkRectangle logical_geometry;
-+
++  /* Only store the device rectangle here. update_monitor_logical_geometry()
++   * publishes all logical rectangles once discovery is complete, so observers
++   * never see provisional rectangles that still overlap because of per-monitor
++   * scaling. */
 +  monitor->device_geometry = *geometry;
 +  monitor->scale = *scale;
 +
-+  gdk_x11_scale_rect_from_device (scale, geometry, &logical_geometry);
-+  gdk_monitor_set_geometry (GDK_MONITOR (monitor), &logical_geometry);
 +  gdk_monitor_set_scale (GDK_MONITOR (monitor), gdk_x11_scale_to_double (scale));
 +}
 +
