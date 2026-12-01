@@ -215,7 +215,7 @@ index c9f49f71..8e78b205 100644
          qxcbxsettings.cpp qxcbxsettings.h
      DEFINES
 diff --git a/src/plugins/platforms/xcb/qxcbscreen.cpp b/src/plugins/platforms/xcb/qxcbscreen.cpp
-index 4d8e8540..b4ef1c9d 100644
+index 4d8e8540..36e8a441 100644
 --- a/src/plugins/platforms/xcb/qxcbscreen.cpp
 +++ b/src/plugins/platforms/xcb/qxcbscreen.cpp
 @@ -15,6 +15,7 @@
@@ -255,8 +255,28 @@ index 4d8e8540..b4ef1c9d 100644
  }
  
  static inline bool translate(xcb_connection_t *connection, xcb_window_t child, xcb_window_t parent,
+@@ -1120,6 +1135,10 @@ QByteArray QXcbScreen::getEdid() const
+     return result;
+ }
+ 
++// Upper end of the range the DPI property advertises (96 is 1x). Any client can
++// set the property, so an unbounded value would scale every window arbitrarily.
++static constexpr int32_t maxRandrDpi = 960;
++
+ std::optional<qreal> QXcbScreen::readHighDpiScaleFactor() const
+ {
+     if (!connection()->isAtLeastXRandR12() || m_output == XCB_NONE)
+@@ -1134,7 +1153,7 @@ std::optional<qreal> QXcbScreen::readHighDpiScaleFactor() const
+     if (dpi <= 0)
+         return std::nullopt;
+ 
+-    return dpi / logicalBaseDpi().first;
++    return qMin(dpi, maxRandrDpi) / logicalBaseDpi().first;
+ }
+ 
+ static inline void formatRect(QDebug &debug, const QRect r)
 diff --git a/src/plugins/platforms/xcb/qxcbwindow.cpp b/src/plugins/platforms/xcb/qxcbwindow.cpp
-index 9fbc1543..785f2383 100644
+index 9fbc1543..b7e7e1d9 100644
 --- a/src/plugins/platforms/xcb/qxcbwindow.cpp
 +++ b/src/plugins/platforms/xcb/qxcbwindow.cpp
 @@ -573,12 +573,7 @@ void QXcbWindow::setGeometry(const QRect &rect)
@@ -290,7 +310,7 @@ index 9fbc1543..785f2383 100644
  QMargins QXcbWindow::frameMargins() const
  {
      if (m_dirtyFrameMargins) {
-@@ -1818,28 +1823,75 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
+@@ -1818,28 +1823,74 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
      }
  
      const QRect actualGeometry = QRect(pos, QSize(event->width, event->height));
@@ -348,14 +368,13 @@ index 9fbc1543..785f2383 100644
 +        }
 +    } else {
 +        // Stock behavior: report the move and the screen change without
-+        // requesting a native resize. Do not queue a redundant assignment to
-+        // the current screen; an older queued event must not undo a newer
-+        // synchronous RandR switch.
++        // requesting a native resize. Always queue the screen: the current
++        // screen only changes once a queued event is processed, so comparing
++        // against it can drop the assignment back to a screen the window
++        // already left.
 +        QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
-+        if (newScreen != currentScreen) {
-+            QWindowSystemInterface::handleWindowScreenChanged(
-+                    window(), newScreen->QPlatformScreen::screen());
-+        }
++        QWindowSystemInterface::handleWindowScreenChanged(
++                window(), newScreen->QPlatformScreen::screen());
 +    }
  
      if (!qFuzzyCompare(QHighDpiScaling::factor(newScreen), m_sizeHintsScaleFactor))
@@ -377,7 +396,7 @@ index 9fbc1543..785f2383 100644
  
      if (connection()->hasXSync() && m_syncState == SyncReceived)
          m_syncState = SyncAndConfigureReceived;
-@@ -2282,6 +2334,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
+@@ -2282,6 +2333,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
              m_windowState = newState;
              if ((m_windowState & Qt::WindowMinimized) && connection()->mouseGrabber() == this)
                  connection()->setMouseGrabber(nullptr);
