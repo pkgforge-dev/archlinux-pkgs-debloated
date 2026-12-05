@@ -186,7 +186,7 @@ index a8c2b4e6..1fc4df21 100644
  
  // ----------------- QNativeInterface -----------------
 diff --git a/src/gui/kernel/qwindow.cpp b/src/gui/kernel/qwindow.cpp
-index 84699bcf..1acb91ff 100644
+index 84699bcf..808a99e7 100644
 --- a/src/gui/kernel/qwindow.cpp
 +++ b/src/gui/kernel/qwindow.cpp
 @@ -239,21 +239,8 @@ void QWindowPrivate::init(QWindow *parent, QScreen *targetScreen)
@@ -213,7 +213,7 @@ index 84699bcf..1acb91ff 100644
      });
  
      if (parentWindow) {
-@@ -1466,6 +1453,23 @@ bool QWindowPrivate::updateDevicePixelRatio()
+@@ -1466,6 +1453,27 @@ bool QWindowPrivate::updateDevicePixelRatio()
      return true;
  }
  
@@ -222,12 +222,16 @@ index 84699bcf..1acb91ff 100644
 +    // We may have changed scaling; trigger resize event if needed,
 +    // except on Windows, where we send resize events during WM_DPICHANGED
 +    // event handling. FIXME: unify DPI change handling across all platforms.
++    //
++    // The geometry conversion is deliberately the stock one: this runs on every
++    // platform for every screen change, so it must stay independent of the
++    // RandR DPI property.
 +#ifndef Q_OS_WIN
 +    Q_Q(QWindow);
 +    if (const auto *handle = q->handle()) {
 +        QWindowSystemInterfacePrivate::GeometryChangeEvent gce(q,
 +                    QHighDpi::fromNativeWindowGeometry(handle->QPlatformWindow::geometry(), q),
-+                    QHighDpi::fromNativeWindowGeometry(handle->geometry(), q));
++                    QHighDpi::fromNativePixels(handle->geometry(), q));
 +        QGuiApplicationPrivate::processGeometryChangeEvent(&gce);
 +    }
 +#endif

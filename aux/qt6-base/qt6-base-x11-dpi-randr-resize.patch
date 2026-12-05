@@ -276,7 +276,7 @@ index 4d8e8540..36e8a441 100644
  
  static inline void formatRect(QDebug &debug, const QRect r)
 diff --git a/src/plugins/platforms/xcb/qxcbwindow.cpp b/src/plugins/platforms/xcb/qxcbwindow.cpp
-index 9fbc1543..b7e7e1d9 100644
+index 9fbc1543..79e129b6 100644
 --- a/src/plugins/platforms/xcb/qxcbwindow.cpp
 +++ b/src/plugins/platforms/xcb/qxcbwindow.cpp
 @@ -573,12 +573,7 @@ void QXcbWindow::setGeometry(const QRect &rect)
@@ -396,11 +396,18 @@ index 9fbc1543..b7e7e1d9 100644
  
      if (connection()->hasXSync() && m_syncState == SyncReceived)
          m_syncState = SyncAndConfigureReceived;
-@@ -2282,6 +2333,7 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
+@@ -2282,6 +2333,14 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
              m_windowState = newState;
              if ((m_windowState & Qt::WindowMinimized) && connection()->mouseGrabber() == this)
                  connection()->setMouseGrabber(nullptr);
-+            updateScreen();
++            // Only for screens whose factor comes from the RandR DPI property:
++            // on every other server the stock configure path already assigns
++            // the screen, and queueing a screen change here would be new
++            // behaviour for no reason.
++            if (QXcbScreen *currentScreen = xcbScreen();
++                currentScreen && QHighDpiScaling::isPlatformScreenScaleFactor(currentScreen)) {
++                updateScreen();
++            }
          }
          return;
      } else if (event->atom == atom(QXcbAtom::Atom_NET_FRAME_EXTENTS)) {
