@@ -17,6 +17,13 @@ This repo makes modified versiones of Archlinux packages, these are intended for
 * `llvm-libs-nano` is a copy of `llvm-libs-mini`, kept for backwards compatibility with scripts that hardcode the `-nano` name.
 
 * `qt6-base-mini` and `libxml2-mini`, remove 30 MiB libicudata lib dependency.
+  `qt6-base-mini` also reads per-monitor fractional scaling from the `DPI` RandR
+  output property on X11 (for example `xrandr --output DP-1 --set DPI 144` for
+  1.5x). The patches are in `aux/qt6-base`.
+
+* `gtk4-mini` removes the Vulkan renderer, Broadway, CUPS and cloudproviders. It
+  also has the same per-monitor fractional scaling support, with the patches in
+  `aux/gtk4`.
 
 * `ffmpeg-mini` which removes 20 MiB libx265.so dependency, also removes AV1 enconding support (decoding still works).
 

@@ -1,0 +1,692 @@
+diff --git a/src/gui/kernel/qhighdpiscaling.cpp b/src/gui/kernel/qhighdpiscaling.cpp
+index e0e0e14b..e9bb3693 100644
+--- a/src/gui/kernel/qhighdpiscaling.cpp
++++ b/src/gui/kernel/qhighdpiscaling.cpp
+@@ -232,6 +232,7 @@ qreal QHighDpiScaling::m_factor = 1.0;
+ bool QHighDpiScaling::m_active = false; //"overall active" - is there any scale factor set.
+ bool QHighDpiScaling::m_usePlatformPluginDpi = false; // use scale factor based on platform plugin DPI
+ bool QHighDpiScaling::m_platformPluginDpiScalingActive  = false; // platform plugin DPI gives a scale factor > 1
++bool QHighDpiScaling::m_randrScalingActive = false; // a RandR DPI factor gives a scale factor != 1
+ bool QHighDpiScaling::m_globalScalingActive = false; // global scale factor is active
+ bool QHighDpiScaling::m_screenFactorSet = false; // a per-screen scale factor != 1 is in use
+ bool QHighDpiScaling::m_usePhysicalDpi = false;
+@@ -431,6 +432,7 @@ void QHighDpiScaling::initHighDpiScaling()
+     // High-dpi scaling is enabled by default; check for global disable.
+     m_usePlatformPluginDpi = envEnableHighDpiScaling.value_or(1) > 0;
+     m_platformPluginDpiScalingActive = false; // see updateHighDpiScaling()
++    m_randrScalingActive = false;
+ 
+     // Check for glabal scale factor (different from 1)
+     m_factor = envScaleFactor.value_or(qreal(1));
+@@ -510,26 +512,45 @@ void QHighDpiScaling::updateHighDpiScaling()
+         }
+     }
+ 
+-    // Recompute instead of latching: the RandR DPI property can be withdrawn
+-    // (output unplugged, property deleted, compositor restarted), and a latched
+-    // flag would keep scaling active with a factor nothing publishes any more.
+-    m_platformPluginDpiScalingActive = false;
+-    if (m_usePlatformPluginDpi) {
++    // Keep the stock legacy latch for XSETTINGS/physical DPI, but do not let a
++    // RandR factor set it. RandR activity is tracked separately so withdrawing
++    // the property does not change the legacy DPI policy.
++    if (m_usePlatformPluginDpi && !m_platformPluginDpiScalingActive) {
+         const auto screens = QGuiApplication::screens();
+         for (QScreen *screen : screens) {
+-            if (!qFuzzyCompare(screenSubfactor(screen->handle()), qreal(1))) {
++            if (!qFuzzyCompare(screenSubfactor(screen->handle(), false), qreal(1))) {
+                 m_platformPluginDpiScalingActive = true;
+                 break;
+             }
+         }
+     }
+ 
+-    m_active = m_globalScalingActive || m_screenFactorSet || m_platformPluginDpiScalingActive;
++    updateHighDpiScalingState();
+ 
+     qCDebug(lcHighDpi) << "Update done, high-DPI scaling is"
+                        << (m_active ? "active" : "inactive");
+ }
+ 
++void QHighDpiScaling::updateHighDpiScalingState()
++{
++    m_randrScalingActive = false;
++    if (m_usePlatformPluginDpi) {
++        const auto screens = QGuiApplication::screens();
++        for (QScreen *screen : screens) {
++            if (!isPlatformScreenScaleFactor(screen->handle()))
++                continue;
++            if (const std::optional<qreal> factor = platformScreenFactor(screen->handle());
++                factor && !qFuzzyCompare(*factor, qreal(1))) {
++                m_randrScalingActive = true;
++                break;
++            }
++        }
++    }
++
++    m_active = m_globalScalingActive || m_screenFactorSet
++        || m_platformPluginDpiScalingActive || m_randrScalingActive;
++}
++
+ /*
+     Sets the global scale factor which is applied to all windows.
+ */
+@@ -550,26 +571,35 @@ void QHighDpiScaling::setGlobalFactor(qreal factor)
+ 
+     m_globalScalingActive = !qFuzzyCompare(factor, qreal(1));
+     m_factor = m_globalScalingActive ? factor : qreal(1);
+-    m_active = m_globalScalingActive || m_screenFactorSet || m_platformPluginDpiScalingActive ;
++    m_active = m_globalScalingActive || m_screenFactorSet
++        || m_platformPluginDpiScalingActive || m_randrScalingActive;
+     for (QScreen *screen : screens)
+         screen->d_func()->updateGeometry();
+ }
+ 
+ static const char scaleFactorProperty[] = "_q_scaleFactor";
+ 
+-bool QHighDpiScaling::isPlatformScreenScaleFactor(const QPlatformScreen *screen)
++bool QHighDpiScaling::hasExplicitScreenFactor(const QPlatformScreen *screen)
+ {
+-    if (!m_usePlatformPluginDpi || !screen || !screen->highDpiScaleFactor().has_value())
++    if (!screen)
+         return false;
+ 
+     if (QScreen *qScreen = screen->screen()) {
+         bool screenPropertyUsed = false;
+         qScreen->property(scaleFactorProperty).toReal(&screenPropertyUsed);
+         if (screenPropertyUsed)
+-            return false;
++            return true;
+     }
+ 
+-    return !m_namedScreenScaleFactors.contains(screen->name());
++    return m_namedScreenScaleFactors.contains(screen->name());
++}
++
++bool QHighDpiScaling::isPlatformScreenScaleFactor(const QPlatformScreen *screen)
++{
++    return m_usePlatformPluginDpi
++        && screen
++        && screen->highDpiScaleFactor().has_value()
++        && !hasExplicitScreenFactor(screen);
+ }
+ 
+ /*
+@@ -615,19 +645,23 @@ QPoint QHighDpiScaling::mapPositionFromNative(const QPoint &pos, const QPlatform
+     return (pos - topLeft) / scaleFactor + topLeft;
+ }
+ 
+-qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
++qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen, bool usePlatformFactor)
+ {
+     auto factor = qreal(1.0);
+     if (!screen)
+         return factor;
+ 
++    const std::optional<qreal> platformFactor =
++        usePlatformFactor ? platformScreenFactor(screen) : std::nullopt;
++
+     // Unlike the other code where factors are combined by multiplication,
+     // factors from QT_SCREEN_SCALE_FACTORS takes precedence over the factor
+     // computed from platform plugin DPI, including the RandR DPI property.
+     // The rationale is that the user is setting the factor to override
+-    // erroneous DPI values.
++    // erroneous DPI values. An explicit 1x factor is ignored on the legacy
++    // path (stock behavior), but must override a RandR factor.
+     bool screenPropertyUsed = false;
+-    if (m_screenFactorSet) {
++    if (m_screenFactorSet || platformFactor.has_value()) {
+         // Check if there is a factor set on the screen object or associated
+         // with the screen name. These are mutually exclusive, so checking
+         // order is not significant.
+@@ -645,7 +679,7 @@ qreal QHighDpiScaling::screenSubfactor(const QPlatformScreen *screen)
+     }
+ 
+     if (!screenPropertyUsed && m_usePlatformPluginDpi) {
+-        if (const std::optional<qreal> platformFactor = platformScreenFactor(screen))
++        if (platformFactor)
+             factor = *platformFactor;
+         else
+             factor = roundScaleFactor(rawScaleFactor(screen));
+diff --git a/src/gui/kernel/qhighdpiscaling_p.h b/src/gui/kernel/qhighdpiscaling_p.h
+index 29b473ec..29d53045 100644
+--- a/src/gui/kernel/qhighdpiscaling_p.h
++++ b/src/gui/kernel/qhighdpiscaling_p.h
+@@ -56,6 +56,7 @@ public:
+ 
+     static void initHighDpiScaling();
+     static void updateHighDpiScaling();
++    static void updateHighDpiScalingState();
+     static void setGlobalFactor(qreal factor);
+     static void setScreenFactor(QScreen *screen, qreal factor);
+ 
+@@ -67,6 +68,10 @@ public:
+     // precedence, so platform-specific window rescaling must stay disabled.
+     static bool isPlatformScreenScaleFactor(const QPlatformScreen *screen);
+ 
++    // True when QT_SCREEN_SCALE_FACTORS or setScreenFactor() configured this
++    // screen, including an explicit 1x factor.
++    static bool hasExplicitScreenFactor(const QPlatformScreen *screen);
++
+     struct Point {
+         enum Kind {
+             Invalid,
+@@ -107,7 +112,7 @@ private:
+ 
+     static qreal rawScaleFactor(const QPlatformScreen *screen);
+     static QDpi effectiveLogicalDpi(const QPlatformScreen *screen, qreal rawFactor, qreal roundedFactor);
+-    static qreal screenSubfactor(const QPlatformScreen *screen);
++    static qreal screenSubfactor(const QPlatformScreen *screen, bool usePlatformFactor = true);
+     static QScreen *screenForPosition(Point position, QScreen *guess);
+     static QList<QHighDpiScaling::ScreenFactor> parseScreenScaleFactorsSpec(QStringView screenScaleFactors);
+ 
+@@ -115,6 +120,7 @@ private:
+     static bool m_active;
+     static bool m_usePlatformPluginDpi;
+     static bool m_platformPluginDpiScalingActive;
++    static bool m_randrScalingActive;
+     static bool m_globalScalingActive;
+     static bool m_screenFactorSet;
+     static bool m_usePhysicalDpi;
+diff --git a/src/gui/kernel/qwindowsysteminterface.cpp b/src/gui/kernel/qwindowsysteminterface.cpp
+index b8ddafc8..f1cce463 100644
+--- a/src/gui/kernel/qwindowsysteminterface.cpp
++++ b/src/gui/kernel/qwindowsysteminterface.cpp
+@@ -750,7 +750,8 @@ void QWindowSystemInterface::handleScreenRemoved(QPlatformScreen *platformScreen
+     const bool wasPrimary = QGuiApplication::primaryScreen() == screen;
+     QGuiApplicationPrivate::screen_list.removeOne(screen);
+     QGuiApplicationPrivate::resetCachedDevicePixelRatio();
+-    QHighDpiScaling::updateHighDpiScaling();
++    if (platformScreen->highDpiScaleFactor().has_value())
++        QHighDpiScaling::updateHighDpiScalingState();
+ 
+     if (qGuiApp) {
+         QScreen *newPrimaryScreen = QGuiApplication::primaryScreen();
+diff --git a/src/plugins/platforms/xcb/CMakeLists.txt b/src/plugins/platforms/xcb/CMakeLists.txt
+index c9f49f71..8e78b205 100644
+--- a/src/plugins/platforms/xcb/CMakeLists.txt
++++ b/src/plugins/platforms/xcb/CMakeLists.txt
+@@ -39,6 +39,7 @@ qt_internal_add_module(XcbQpaPrivate
+         qxcbscreen.cpp qxcbscreen.h
+         qxcbsystemtraytracker.cpp qxcbsystemtraytracker.h
+         qxcbwindow.cpp qxcbwindow.h
++        qxcbwindow_scale.cpp
+         qxcbwmsupport.cpp qxcbwmsupport.h
+         qxcbxsettings.cpp qxcbxsettings.h
+     DEFINES
+diff --git a/src/plugins/platforms/xcb/qxcbscreen.cpp b/src/plugins/platforms/xcb/qxcbscreen.cpp
+index 4d8e8540..36e8a441 100644
+--- a/src/plugins/platforms/xcb/qxcbscreen.cpp
++++ b/src/plugins/platforms/xcb/qxcbscreen.cpp
+@@ -15,6 +15,7 @@
+ #include <QtAlgorithms>
+ 
+ #include <qpa/qwindowsysteminterface.h>
++#include <private/qhighdpiscaling_p.h>
+ #include <private/qmath_p.h>
+ 
+ QT_BEGIN_NAMESPACE
+@@ -991,11 +992,25 @@ void QXcbScreen::updateHighDpiScaleFactor()
+     if (factor == highDpiScaleFactor())
+         return;
+ 
++    const qreal oldFactor = QHighDpiScaling::factor(this);
+     setHighDpiScaleFactor(factor);
+-    if (QScreen *screen = QPlatformScreen::screen()) {
+-        const QDpi dpi = logicalDpi();
++
++    // Only recompute RandR-dependent state. Applying the ordered screen-factor
++    // list here would reindex explicit factors when the property is irrelevant.
++    QHighDpiScaling::updateHighDpiScalingState();
++
++    const qreal newFactor = QHighDpiScaling::factor(this);
++    if (qFuzzyCompare(oldFactor, newFactor))
++        return;
++
++    QScreen *screen = QPlatformScreen::screen();
++    if (!screen)
++        return;
++
++    const QDpi dpi = logicalDpi();
++    QXcbWindow::rescale(windows(), oldFactor, newFactor, [screen, dpi] {
+         QWindowSystemInterface::handleScreenLogicalDotsPerInchChange(screen, dpi.first, dpi.second);
+-    }
++    }, true);
+ }
+ 
+ static inline bool translate(xcb_connection_t *connection, xcb_window_t child, xcb_window_t parent,
+@@ -1120,6 +1135,10 @@ QByteArray QXcbScreen::getEdid() const
+     return result;
+ }
+ 
++// Upper end of the range the DPI property advertises (96 is 1x). Any client can
++// set the property, so an unbounded value would scale every window arbitrarily.
++static constexpr int32_t maxRandrDpi = 960;
++
+ std::optional<qreal> QXcbScreen::readHighDpiScaleFactor() const
+ {
+     if (!connection()->isAtLeastXRandR12() || m_output == XCB_NONE)
+@@ -1134,7 +1153,7 @@ std::optional<qreal> QXcbScreen::readHighDpiScaleFactor() const
+     if (dpi <= 0)
+         return std::nullopt;
+ 
+-    return dpi / logicalBaseDpi().first;
++    return qMin(dpi, maxRandrDpi) / logicalBaseDpi().first;
+ }
+ 
+ static inline void formatRect(QDebug &debug, const QRect r)
+diff --git a/src/plugins/platforms/xcb/qxcbwindow.cpp b/src/plugins/platforms/xcb/qxcbwindow.cpp
+index 9fbc1543..79e129b6 100644
+--- a/src/plugins/platforms/xcb/qxcbwindow.cpp
++++ b/src/plugins/platforms/xcb/qxcbwindow.cpp
+@@ -573,12 +573,7 @@ void QXcbWindow::setGeometry(const QRect &rect)
+         QWindowSystemInterface::handleWindowScreenChanged(window(), newScreen->QPlatformScreen::screen());
+ 
+     if (qt_window_private(window())->positionAutomatic) {
+-        const quint32 mask = XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
+-        const qint32 values[] = {
+-            qBound<qint32>(1,           rect.width(),  XCOORD_MAX),
+-            qBound<qint32>(1,           rect.height(), XCOORD_MAX),
+-        };
+-        xcb_configure_window(xcb_connection(), m_window, mask, reinterpret_cast<const quint32*>(values));
++        configureSize(rect.size());
+     } else {
+         const quint32 mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
+         const qint32 values[] = {
+@@ -602,6 +597,16 @@ void QXcbWindow::setGeometry(const QRect &rect)
+     xcb_flush(xcb_connection());
+ }
+ 
++void QXcbWindow::configureSize(const QSize &size)
++{
++    const quint32 mask = XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
++    const qint32 values[] = {
++        qBound<qint32>(1, size.width(),  XCOORD_MAX),
++        qBound<qint32>(1, size.height(), XCOORD_MAX),
++    };
++    xcb_configure_window(xcb_connection(), m_window, mask, reinterpret_cast<const quint32*>(values));
++}
++
+ QMargins QXcbWindow::frameMargins() const
+ {
+     if (m_dirtyFrameMargins) {
+@@ -1818,28 +1823,74 @@ void QXcbWindow::handleConfigureNotifyEvent(const xcb_configure_notify_event_t *
+     }
+ 
+     const QRect actualGeometry = QRect(pos, QSize(event->width, event->height));
+-    QPlatformScreen *newScreen = QPlatformWindow::parent() ? QPlatformWindow::parent()->screen() : screenForGeometry(actualGeometry);
+-    if (!newScreen)
++    if (!screen())
+         return;
+ 
+-    QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++    QXcbScreen *currentScreen = xcbScreen();
++    QXcbScreen *newScreen = QPlatformWindow::parent()
++        ? parentScreen()
++        : static_cast<QXcbScreen *>(screenForGeometry(actualGeometry));
++    if (!newScreen)
++        return;
+ 
+-    // QPlatformScreen::screen() is updated asynchronously, so we can't compare it
+-    // with the newScreen. Just send the WindowScreenChanged event and QGuiApplication
+-    // will make the comparison later.
+-    QWindowSystemInterface::handleWindowScreenChanged(window(), newScreen->screen());
++    // Only the RandR DPI property owns the scale which needs the window to be
++    // resized. Keep the stock Qt behavior for explicit per-screen factors,
++    // QT_ENABLE_HIGHDPI_SCALING=0 and servers without the property.
++    const bool platformRescale = !QPlatformWindow::parent()
++        && QXcbWindow::canRescaleBetween(currentScreen, newScreen)
++        && !qFuzzyCompare(QHighDpiScaling::factor(currentScreen),
++                          QHighDpiScaling::factor(newScreen));
++
++    if (platformRescale) {
++        if (!m_embedded && !wmControlsSize() && QXcbWindow::pointerButtonPressed(connection())) {
++            if (!m_pointerReleaseTimer.isActive())
++                m_pointerReleaseTimer.start(pointerReleasePollIntervalMs, this);
++            QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++        } else if (m_pointerReleaseTimer.isActive()) {
++            QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++        } else {
++            // Store the native geometry before switching so that the rescale
++            // uses this configure rect, then let switchToScreen() report the
++            // final geometry after the screen change.
++            QPlatformWindow::setGeometry(actualGeometry);
++
++            QPointer<QXcbWindow> self(this);
++            if (staysOnScaleAfterRescale(newScreen)) {
++                switchToScreen(newScreen);
++                // A synchronous screenChanged handler can destroy this window.
++                if (!self)
++                    return;
++            } else {
++                // Resizing would put the window back on the old scale. Keep
++                // the stock event path instead of alternating between sizes.
++                QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++                QWindowSystemInterface::handleWindowScreenChanged(
++                        window(), newScreen->QPlatformScreen::screen());
++            }
++        }
++    } else {
++        // Stock behavior: report the move and the screen change without
++        // requesting a native resize. Always queue the screen: the current
++        // screen only changes once a queued event is processed, so comparing
++        // against it can drop the assignment back to a screen the window
++        // already left.
++        QWindowSystemInterface::handleGeometryChange(window(), actualGeometry);
++        QWindowSystemInterface::handleWindowScreenChanged(
++                window(), newScreen->QPlatformScreen::screen());
++    }
+ 
+     if (!qFuzzyCompare(QHighDpiScaling::factor(newScreen), m_sizeHintsScaleFactor))
+         propagateSizeHints();
+ 
+     // Send the synthetic expose event on resize only when the window is shrunk,
+     // because the "XCB_GRAVITY_NORTH_WEST" flag doesn't send it automatically.
++    const QSize currentSize = geometry().size();
+     if (!m_oldWindowSize.isEmpty()
+-            && (actualGeometry.width() < m_oldWindowSize.width()
+-                || actualGeometry.height() < m_oldWindowSize.height())) {
+-        QWindowSystemInterface::handleExposeEvent(window(), QRegion(0, 0, actualGeometry.width(), actualGeometry.height()));
++            && (currentSize.width() < m_oldWindowSize.width()
++                || currentSize.height() < m_oldWindowSize.height())) {
++        QWindowSystemInterface::handleExposeEvent(window(), QRegion(0, 0, currentSize.width(), currentSize.height()));
+     }
+-    m_oldWindowSize = actualGeometry.size();
++    m_oldWindowSize = currentSize;
+ 
+     if (connection()->hasXSync() && m_syncState == SyncReceived)
+         m_syncState = SyncAndConfigureReceived;
+@@ -2282,6 +2333,14 @@ void QXcbWindow::handlePropertyNotifyEvent(const xcb_property_notify_event_t *ev
+             m_windowState = newState;
+             if ((m_windowState & Qt::WindowMinimized) && connection()->mouseGrabber() == this)
+                 connection()->setMouseGrabber(nullptr);
++            // Only for screens whose factor comes from the RandR DPI property:
++            // on every other server the stock configure path already assigns
++            // the screen, and queueing a screen change here would be new
++            // behaviour for no reason.
++            if (QXcbScreen *currentScreen = xcbScreen();
++                currentScreen && QHighDpiScaling::isPlatformScreenScaleFactor(currentScreen)) {
++                updateScreen();
++            }
+         }
+         return;
+     } else if (event->atom == atom(QXcbAtom::Atom_NET_FRAME_EXTENTS)) {
+diff --git a/src/plugins/platforms/xcb/qxcbwindow.h b/src/plugins/platforms/xcb/qxcbwindow.h
+index 6644dddc..7e1f7d29 100644
+--- a/src/plugins/platforms/xcb/qxcbwindow.h
++++ b/src/plugins/platforms/xcb/qxcbwindow.h
+@@ -6,8 +6,10 @@
+ 
+ #include <qpa/qplatformwindow.h>
+ #include <qpa/qplatformwindow_p.h>
++#include <QtCore/QBasicTimer>
+ #include <QtCore/QObject>
+ #include <QtCore/QPointer>
++#include <QtCore/qxpfunctional.h>
+ #include <QtGui/QSurfaceFormat>
+ #include <QtGui/QImage>
+ 
+@@ -161,6 +163,12 @@ public:
+     int swapInterval() const { return m_swapInterval; }
+     void setSwapInterval(int swapInterval) { m_swapInterval = swapInterval; }
+ 
++    static void rescale(const QWindowList &windows, qreal oldFactor, qreal newFactor,
++                        qxp::function_ref<void()> applyScale, bool checkStability = false);
++    static bool pointerButtonPressed(QXcbConnection *connection);
++    static bool canRescaleBetween(const QXcbScreen *from, const QXcbScreen *to);
++    static constexpr int pointerReleasePollIntervalMs = 100;
++
+ public Q_SLOTS:
+     void updateSyncRequestCounter();
+ 
+@@ -172,6 +180,16 @@ protected:
+     QXcbScreen *parentScreen();
+     QXcbScreen *initialScreen() const;
+ 
++    void timerEvent(QTimerEvent *event) override;
++    void updateScreen();
++    void switchToScreen(QXcbScreen *screen);
++    bool staysOnScaleAfterRescale(const QXcbScreen *screen) const;
++    bool keepsLogicalSizeOnRescale() const;
++    bool wmControlsSize() const;
++    QRect rescaledGeometry(qreal oldFactor, qreal newFactor) const;
++    void finishRescale(bool keepsLogicalSize);
++    void configureSize(const QSize &size);
++
+     void setNetWmState(bool set, xcb_atom_t one, xcb_atom_t two = 0);
+     void setNetWmState(Qt::WindowFlags flags);
+     void setNetWmState(Qt::WindowStates state);
+@@ -259,6 +277,7 @@ protected:
+     int m_swapInterval = -1;
+ 
+     qreal m_sizeHintsScaleFactor = 1.0;
++    QBasicTimer m_pointerReleaseTimer;
+ 
+     RecreationReasons m_recreationReasons = RecreationNotNeeded;
+ 
+diff --git a/src/plugins/platforms/xcb/qxcbwindow_scale.cpp b/src/plugins/platforms/xcb/qxcbwindow_scale.cpp
+new file mode 100644
+index 00000000..fdfcb2f5
+--- /dev/null
++++ b/src/plugins/platforms/xcb/qxcbwindow_scale.cpp
+@@ -0,0 +1,220 @@
++// SPDX-License-Identifier: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "qxcbwindow.h"
++
++#include "qxcbconnection.h"
++#include "qxcbcursor.h"
++#include "qxcbscreen.h"
++
++#include <QtCore/QTimerEvent>
++#include <QtGui/private/qhighdpiscaling_p.h>
++#include <qpa/qwindowsysteminterface.h>
++
++QT_BEGIN_NAMESPACE
++
++bool QXcbWindow::pointerButtonPressed(QXcbConnection *connection)
++{
++    QXcbVirtualDesktop *virtualDesktop = nullptr;
++    QPoint pos;
++    int mask = 0;
++    QXcbCursor::queryPointer(connection, &virtualDesktop, &pos, &mask);
++
++    return (mask & (XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3)) != 0;
++}
++
++bool QXcbWindow::canRescaleBetween(const QXcbScreen *from, const QXcbScreen *to)
++{
++    if (!from || !to)
++        return false;
++
++    if (QHighDpiScaling::hasExplicitScreenFactor(from) ||
++        QHighDpiScaling::hasExplicitScreenFactor(to))
++        return false;
++
++    // Allow a RandR factor on either endpoint (a property-less output simply
++    // uses the default scale), but keep wholly legacy crossings stock.
++    return QHighDpiScaling::isPlatformScreenScaleFactor(from)
++        || QHighDpiScaling::isPlatformScreenScaleFactor(to);
++}
++
++void QXcbWindow::rescale(const QWindowList &windows, qreal oldFactor, qreal newFactor,
++                         qxp::function_ref<void()> applyScale, bool checkStability)
++{
++    if (qFuzzyCompare(oldFactor, newFactor)) {
++        applyScale();
++        return;
++    }
++
++    struct RescaledWindow
++    {
++        QPointer<QXcbWindow> window;
++        bool keepsLogicalSize;
++    };
++
++    QList<RescaledWindow> rescaledWindows;
++    for (QWindow *window : windows) {
++        auto *platformWindow = static_cast<QXcbWindow *>(window->handle());
++        if (!platformWindow || platformWindow->isForeignWindow())
++            continue;
++
++        bool keepsLogicalSize = platformWindow->keepsLogicalSizeOnRescale();
++        if (keepsLogicalSize && checkStability) {
++            keepsLogicalSize = platformWindow->staysOnScaleAfterRescale(
++                    platformWindow->xcbScreen());
++        }
++        if (keepsLogicalSize)
++            platformWindow->QPlatformWindow::setGeometry(platformWindow->rescaledGeometry(oldFactor, newFactor));
++        rescaledWindows.append({ platformWindow, keepsLogicalSize });
++    }
++
++    applyScale();
++
++    for (const RescaledWindow &rescaled : std::as_const(rescaledWindows)) {
++        if (!rescaled.window)
++            continue;
++
++        rescaled.window->finishRescale(rescaled.keepsLogicalSize);
++
++        // When the native size is kept (for example a maximized window), the
++        // window manager need not send a configure event. Report the new
++        // logical geometry from this RandR-only path.
++        if (!rescaled.keepsLogicalSize) {
++            QWindowSystemInterface::handleGeometryChange(
++                    rescaled.window->window(), rescaled.window->geometry());
++        }
++    }
++}
++
++void QXcbWindow::timerEvent(QTimerEvent *event)
++{
++    if (event->id() != m_pointerReleaseTimer.id()) {
++        QObject::timerEvent(event);
++        return;
++    }
++
++    if (pointerButtonPressed(connection()))
++        return;
++
++    m_pointerReleaseTimer.stop();
++
++    // Pick the screen from the window geometry, not from the pointer. A window
++    // can straddle the boundary while its resize edge is released on the other
++    // monitor.
++    updateScreen();
++}
++
++void QXcbWindow::updateScreen()
++{
++    if (m_pointerReleaseTimer.isActive())
++        return;
++
++    auto *screen = static_cast<QXcbScreen *>(screenForGeometry(geometry()));
++    if (!screen)
++        return;
++
++    if (!canRescaleBetween(xcbScreen(), screen)) {
++        // The scale source disappeared while the move was deferred. Cancel the
++        // resize, but still deliver the screen selected by the geometry.
++        QWindowSystemInterface::handleWindowScreenChanged(
++                window(), screen->QPlatformScreen::screen());
++        return;
++    }
++
++    if (staysOnScaleAfterRescale(screen)) {
++        switchToScreen(screen);
++    } else {
++        // Do not resize, but still report the screen selected by the window
++        // geometry, matching the immediate configure fallback.
++        QWindowSystemInterface::handleWindowScreenChanged(
++                window(), screen->QPlatformScreen::screen());
++    }
++}
++
++void QXcbWindow::switchToScreen(QXcbScreen *screen)
++{
++    if (screen == xcbScreen())
++        return;
++
++    // This is the shared entry point for configure, window-state and delayed
++    // release handling. Never resize for wholly legacy crossings or explicit
++    // per-screen overrides.
++    if (!canRescaleBetween(xcbScreen(), screen))
++        return;
++
++    QWindowList windows = window()->findChildren<QWindow *>();
++    windows.removeIf([](const QWindow *child) { return child->isTopLevel(); });
++    windows.prepend(window());
++
++    QPointer<QXcbWindow> self(this);
++    rescale(windows, QHighDpiScaling::factor(window()), QHighDpiScaling::factor(screen), [this, screen] {
++        QWindowSystemInterface::handleWindowScreenChanged<QWindowSystemInterface::SynchronousDelivery>(
++                window(), screen->QPlatformScreen::screen());
++    });
++
++    // A synchronous screenChanged handler can destroy the platform window.
++    if (!self)
++        return;
++
++    // Queue the destination screen again after any older configure events were
++    // queued. The synchronous switch above is not ordered with them; this
++    // assignment is, so a stale queued screen cannot undo the RandR switch.
++    QWindowSystemInterface::handleWindowScreenChanged(
++            window(), screen->QPlatformScreen::screen());
++
++    // The synchronous screen change converts the current geometry using the new
++    // screen, while configure events queued earlier used the old screen's
++    // origin. Report the final geometry again so those stale events cannot
++    // overwrite the last reported position.
++    QWindowSystemInterface::handleGeometryChange(window(), geometry());
++}
++
++bool QXcbWindow::staysOnScaleAfterRescale(const QXcbScreen *screen) const
++{
++    const qreal oldFactor = QHighDpiScaling::factor(window());
++    const qreal newFactor = QHighDpiScaling::factor(screen);
++    if (qFuzzyCompare(oldFactor, newFactor) || !keepsLogicalSizeOnRescale())
++        return true;
++
++    const QPlatformScreen *rescaledScreen = screenForGeometry(rescaledGeometry(oldFactor, newFactor));
++    return rescaledScreen && qFuzzyCompare(QHighDpiScaling::factor(rescaledScreen), newFactor);
++}
++
++bool QXcbWindow::keepsLogicalSizeOnRescale() const
++{
++    if (m_embedded)
++        return false;
++
++    if (QPlatformWindow::parent())
++        return true;
++
++    return !wmControlsSize() && !m_pointerReleaseTimer.isActive();
++}
++
++bool QXcbWindow::wmControlsSize() const
++{
++    return m_windowState.testAnyFlags(Qt::WindowMinimized | Qt::WindowMaximized | Qt::WindowFullScreen);
++}
++
++QRect QXcbWindow::rescaledGeometry(qreal oldFactor, qreal newFactor) const
++{
++    const QRect nativeGeometry = geometry();
++    const QPoint origin = QPlatformWindow::parent() ? QPoint() : nativeGeometry.topLeft();
++    return QHighDpi::scale(QHighDpi::fromNative(nativeGeometry, oldFactor, origin), newFactor, origin);
++}
++
++void QXcbWindow::finishRescale(bool keepsLogicalSize)
++{
++    if (QPlatformWindow::parent()) {
++        if (keepsLogicalSize)
++            setGeometry(geometry());
++        return;
++    }
++
++    propagateSizeHints();
++    if (keepsLogicalSize)
++        configureSize(geometry().size());
++
++    xcb_flush(xcb_connection());
++}
++
++QT_END_NAMESPACE

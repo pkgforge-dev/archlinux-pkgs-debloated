@@ -1,0 +1,2944 @@
+diff --git a/docs/reference/gtk/x11.md b/docs/reference/gtk/x11.md
+index a858ae2..55b6b86 100644
+--- a/docs/reference/gtk/x11.md
++++ b/docs/reference/gtk/x11.md
+@@ -25,6 +25,29 @@ high-dpi displays. Normally, GDK will pick up a suitable scale factor
+ for each monitor from the display system. This environment variable
+ allows to override that.
+ 
++## Scaling
++
++GDK reads the scale of each monitor from the `DPI` property of its RandR
++output. The property is a 32-bit `INTEGER` or `CARDINAL`, where 96 means
++a scale of 1 and 144 means a scale of 1.5. Windows use the scale of the
++monitor they are mostly on and follow changes to the property at runtime.
++
++Monitors without the property use `Xft.dpi` divided by 96, multiplied by
++the `Gdk/WindowScalingFactor` XSETTING. `Xft.dpi` is taken from the
++`Xft/DPI` XSETTING or the `Xft.dpi` X resource. Since it scales the whole
++interface, it is not applied to font sizes a second time.
++
++Values below 96 are treated as 96. If `GDK_SCALE` is set, it is used for
++all monitors and `Xft.dpi` only scales fonts.
++
++When the scale of a shown window changes, the window keeps its size in
++device pixels and its size in application pixels changes instead, so it
++doesn't move to another monitor because of the new scale. The minimum size
++of resizable windows is set in device pixels at a scale of 1 and doesn't
++change with the scale, so at higher scales a window can be smaller than its
++content needs, which then gets cut off. Windows that can't be resized keep
++their size in application pixels.
++
+ ## X11-specific APIs
+ 
+ See the [documentation](https://docs.gtk.org/gdk4-x11/) for
+diff --git a/gdk/gdksurface.c b/gdk/gdksurface.c
+index 6a2b27c..ff27666 100644
+--- a/gdk/gdksurface.c
++++ b/gdk/gdksurface.c
+@@ -2473,7 +2473,7 @@ gdk_surface_get_scale (GdkSurface *surface)
+   return GDK_SURFACE_GET_CLASS (surface)->get_scale (surface);
+ }
+ 
+-static void
++void
+ gdk_surface_update_opaque_region (GdkSurface *self)
+ {
+   GdkSurfacePrivate *priv = gdk_surface_get_instance_private (self);
+diff --git a/gdk/gdksurfaceprivate.h b/gdk/gdksurfaceprivate.h
+index 92b4b8b..02c784e 100644
+--- a/gdk/gdksurfaceprivate.h
++++ b/gdk/gdksurfaceprivate.h
+@@ -261,6 +261,7 @@ void       gdk_surface_invalidate_rect    (GdkSurface            *surface,
+ void       gdk_surface_invalidate_region  (GdkSurface            *surface,
+                                            const cairo_region_t  *region);
+ void       _gdk_surface_update_size       (GdkSurface            *surface);
++void       gdk_surface_update_opaque_region (GdkSurface            *self);
+ void       gdk_surface_set_opaque_rect    (GdkSurface            *self,
+                                            const graphene_rect_t *rect);
+ gboolean   gdk_surface_is_opaque          (GdkSurface            *self);
+diff --git a/gdk/x11/gdkcairocontext-x11.c b/gdk/x11/gdkcairocontext-x11.c
+index 887cd6a..b9667eb 100644
+--- a/gdk/x11/gdkcairocontext-x11.c
++++ b/gdk/x11/gdkcairocontext-x11.c
+@@ -34,22 +34,24 @@ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+ G_DEFINE_TYPE (GdkX11CairoContext, gdk_x11_cairo_context, GDK_TYPE_CAIRO_CONTEXT)
+ 
+ static cairo_surface_t *
+-create_cairo_surface_for_surface (GdkSurface *surface)
++create_cairo_surface_for_surface (GdkDrawContext *draw_context)
+ {
++  GdkSurface *surface;
+   GdkDisplay *display;
+   cairo_surface_t *cairo_surface;
+   Visual *visual;
+-  int scale;
+-    
++  guint width, height;
++
++  surface = gdk_draw_context_get_surface (draw_context);
+   display = gdk_surface_get_display (surface);
+-  scale = gdk_surface_get_scale_factor (surface);
++  gdk_draw_context_get_buffer_size (draw_context, &width, &height);
+ 
+   visual = gdk_x11_display_get_window_visual (GDK_X11_DISPLAY (display));
+   cairo_surface = cairo_xlib_surface_create (gdk_x11_display_get_xdisplay (display),
+                                              GDK_SURFACE_XID (surface),
+                                              visual,
+-                                             gdk_surface_get_width (surface) * scale,
+-                                             gdk_surface_get_height (surface) * scale);
++                                             width,
++                                             height);
+ 
+   return cairo_surface;
+ }
+@@ -63,13 +65,11 @@ gdk_x11_cairo_context_begin_frame (GdkDrawContext  *draw_context,
+ {
+   GdkX11CairoContext *self = GDK_X11_CAIRO_CONTEXT (draw_context);
+   GdkRectangle clip_box;
+-  GdkSurface *surface;
+   cairo_format_t format;
+ 
+-  surface = gdk_draw_context_get_surface (draw_context);
+   cairo_region_get_extents (region, &clip_box);
+ 
+-  self->window_surface = create_cairo_surface_for_surface (surface);
++  self->window_surface = create_cairo_surface_for_surface (draw_context);
+ 
+   format = gdk_cairo_format_for_content (cairo_surface_get_content (self->window_surface)),
+   self->paint_surface = cairo_image_surface_create (format,
+diff --git a/gdk/x11/gdkdevice-xi2.c b/gdk/x11/gdkdevice-xi2.c
+index 4b91746..fbcd21c 100644
+--- a/gdk/x11/gdkdevice-xi2.c
++++ b/gdk/x11/gdkdevice-xi2.c
+@@ -198,7 +198,7 @@ gdk_x11_device_xi2_set_surface_cursor (GdkDevice *device,
+                     GDK_SURFACE_XID (surface),
+                     _gdk_x11_display_get_xcursor_with_scale (GDK_SURFACE_DISPLAY (surface),
+                                                              cursor,
+-                                                             gdk_surface_get_scale (surface)));
++                                                             gdk_surface_get_scale_factor (surface)));
+   else
+     XIUndefineCursor (GDK_SURFACE_XDISPLAY (surface),
+                       device_xi2->device_id,
+@@ -220,19 +220,19 @@ gdk_x11_device_xi2_query_state (GdkDevice        *device,
+   XIButtonState button_state;
+   XIModifierState mod_state;
+   XIGroupState group_state;
+-  int scale;
++  double scale;
+ 
+   display = gdk_device_get_display (device);
+   default_screen = GDK_X11_DISPLAY (display)->screen;
+   if (surface == NULL)
+     {
+       xwindow = GDK_DISPLAY_XROOTWIN (display);
+-      scale = default_screen->surface_scale;
++      scale = gdk_x11_scale_to_double (&default_screen->default_scale);
+     }
+   else
+     {
+       xwindow = GDK_SURFACE_XID (surface);
+-      scale = GDK_X11_SURFACE (surface)->surface_scale;
++      scale = gdk_x11_scale_to_double (&GDK_X11_SURFACE (surface)->scale);
+     }
+ 
+   if (!GDK_X11_DISPLAY (display)->trusted_client ||
+@@ -328,7 +328,7 @@ gdk_x11_device_xi2_grab (GdkDevice    *device,
+   else
+     xcursor = _gdk_x11_display_get_xcursor_with_scale (display,
+                                                        cursor,
+-                                                       gdk_surface_get_scale (surface));
++                                                       gdk_surface_get_scale_factor (surface));
+ 
+   mask.deviceid = device_xi2->device_id;
+   mask.mask = _gdk_x11_device_xi2_translate_event_mask (device_manager_xi2,
+@@ -531,10 +531,10 @@ gdk_x11_device_xi2_surface_at_position (GdkDevice       *device,
+     }
+ 
+   if (win_x)
+-    *win_x = (surface) ? (xwin_x / impl->surface_scale) : -1;
++    *win_x = (surface) ? (xwin_x / gdk_x11_scale_to_double (&impl->scale)) : -1;
+ 
+   if (win_y)
+-    *win_y = (surface) ? (xwin_y / impl->surface_scale) : -1;
++    *win_y = (surface) ? (xwin_y / gdk_x11_scale_to_double (&impl->scale)) : -1;
+ 
+ 
+   return surface;
+diff --git a/gdk/x11/gdkdevicemanager-xi2.c b/gdk/x11/gdkdevicemanager-xi2.c
+index 582a562..58ef473 100644
+--- a/gdk/x11/gdkdevicemanager-xi2.c
++++ b/gdk/x11/gdkdevicemanager-xi2.c
+@@ -1512,7 +1512,7 @@ gdk_x11_device_manager_xi2_translate_event (GdkEventTranslator *translator,
+   GdkDevice *device, *source_device;
+   GdkSurface *surface;
+   GdkX11Surface *impl;
+-  int scale;
++  double scale;
+   XIEvent *ev;
+   GdkEvent *event;
+ 
+@@ -1540,7 +1540,7 @@ gdk_x11_device_manager_xi2_translate_event (GdkEventTranslator *translator,
+   if (surface)
+     {
+       impl = GDK_X11_SURFACE (surface);
+-      scale = impl->surface_scale;
++      scale = gdk_x11_scale_to_double (&impl->scale);
+     }
+ 
+   if (ev->evtype == XI_Motion ||
+diff --git a/gdk/x11/gdkdisplay-x11.c b/gdk/x11/gdkdisplay-x11.c
+index e085109..99112d2 100644
+--- a/gdk/x11/gdkdisplay-x11.c
++++ b/gdk/x11/gdkdisplay-x11.c
+@@ -715,16 +715,15 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+ 
+       {
+ 	GdkRectangle expose_rect;
+-        int x2, y2;
+ 
+-        expose_rect.x = xevent->xexpose.x / surface_impl->surface_scale;
+-        expose_rect.y = xevent->xexpose.y / surface_impl->surface_scale;
+-
+-        x2 = (xevent->xexpose.x + xevent->xexpose.width + surface_impl->surface_scale -1) / surface_impl->surface_scale;
+-        expose_rect.width = x2 - expose_rect.x;
+-
+-        y2 = (xevent->xexpose.y + xevent->xexpose.height + surface_impl->surface_scale -1) / surface_impl->surface_scale;
+-        expose_rect.height = y2 - expose_rect.y;
++        gdk_x11_scale_rect_from_device (&surface_impl->scale,
++                                        &(GdkRectangle) {
++                                          xevent->xexpose.x,
++                                          xevent->xexpose.y,
++                                          xevent->xexpose.width,
++                                          xevent->xexpose.height
++                                        },
++                                        &expose_rect);
+ 
+         gdk_surface_invalidate_rect (surface, &expose_rect);
+       }
+@@ -734,7 +733,6 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+     case GraphicsExpose:
+       {
+ 	GdkRectangle expose_rect;
+-        int x2, y2;
+ 
+         GDK_DISPLAY_DEBUG (display, EVENTS,
+                            "graphics expose:\tdrawable: %ld",
+@@ -743,14 +741,14 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+         if (surface == NULL)
+           break;
+ 
+-        expose_rect.x = xevent->xgraphicsexpose.x / surface_impl->surface_scale;
+-        expose_rect.y = xevent->xgraphicsexpose.y / surface_impl->surface_scale;
+-
+-        x2 = (xevent->xgraphicsexpose.x + xevent->xgraphicsexpose.width + surface_impl->surface_scale -1) / surface_impl->surface_scale;
+-        expose_rect.width = x2 - expose_rect.x;
+-
+-        y2 = (xevent->xgraphicsexpose.y + xevent->xgraphicsexpose.height + surface_impl->surface_scale -1) / surface_impl->surface_scale;
+-        expose_rect.height = y2 - expose_rect.y;
++        gdk_x11_scale_rect_from_device (&surface_impl->scale,
++                                        &(GdkRectangle) {
++                                          xevent->xgraphicsexpose.x,
++                                          xevent->xgraphicsexpose.y,
++                                          xevent->xgraphicsexpose.width,
++                                          xevent->xgraphicsexpose.height
++                                        },
++                                        &expose_rect);
+ 
+         gdk_surface_invalidate_rect (surface, &expose_rect);
+       }
+@@ -844,6 +842,8 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+ 	  if (toplevel)
+             gdk_surface_freeze_updates (surface);
+ 
++          gdk_x11_surface_set_viewable (surface, FALSE);
++
+           _gdk_x11_surface_grab_check_unmap (surface, xevent->xany.serial);
+ 
+           gdk_profiler_add_markf (GDK_PROFILER_CURRENT_TIME, 0, "unmapped window", "0x%lx", GDK_SURFACE_XID (surface));
+@@ -870,6 +870,8 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+ 	  if (toplevel)
+ 	    gdk_surface_thaw_updates (surface);
+ 
++          gdk_x11_surface_set_viewable (surface, TRUE);
++
+           if (GDK_PROFILER_IS_RUNNING)
+             {
+               gdk_profiler_end_markf (surface_impl->map_time, "mapped window", "0x%lx", GDK_SURFACE_XID (surface));
+@@ -923,14 +925,11 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+           int x, y;
+           int configured_width;
+           int configured_height;
+-          int new_abs_x, new_abs_y;
+ 
+-          configured_width =
+-            (xevent->xconfigure.width + surface_impl->surface_scale - 1) /
+-            surface_impl->surface_scale;
+-          configured_height =
+-            (xevent->xconfigure.height + surface_impl->surface_scale - 1) /
+-            surface_impl->surface_scale;
++          configured_width = gdk_x11_scale_size_from_device (&surface_impl->scale,
++                                                             xevent->xconfigure.width);
++          configured_height = gdk_x11_scale_size_from_device (&surface_impl->scale,
++                                                              xevent->xconfigure.height);
+ 
+ 	  if (!xevent->xconfigure.send_event &&
+ 	      !xevent->xconfigure.override_redirect &&
+@@ -949,37 +948,24 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+ 					 &tx, &ty,
+ 					 &child_window))
+ 		{
+-		  x = tx / surface_impl->surface_scale;
+-		  y = ty / surface_impl->surface_scale;
++		  x = tx;
++		  y = ty;
+ 		}
+ 	      gdk_x11_display_error_trap_pop_ignored (display);
+ 	    }
+ 	  else
+ 	    {
+-	      x = xevent->xconfigure.x / surface_impl->surface_scale;
+-	      y = xevent->xconfigure.y / surface_impl->surface_scale;
++	      x = xevent->xconfigure.x;
++	      y = xevent->xconfigure.y;
+ 	    }
+ 
+-          new_abs_x = x;
+-          new_abs_y = y;
+-
+-          surface_impl->abs_x = new_abs_x;
+-          surface_impl->abs_y = new_abs_y;
++          gdk_x11_surface_set_device_position (surface, x, y);
+ 
+-          if (surface->parent)
++          if (surface_impl->device_geometry.width != xevent->xconfigure.width ||
++              surface_impl->device_geometry.height != xevent->xconfigure.height)
+             {
+-              GdkX11Surface *parent_impl =
+-                GDK_X11_SURFACE (surface->parent);
+-
+-              surface->x = new_abs_x - parent_impl->abs_x;
+-              surface->y = new_abs_y - parent_impl->abs_y;
+-            }
+-
+-          if (surface_impl->unscaled_width != xevent->xconfigure.width ||
+-              surface_impl->unscaled_height != xevent->xconfigure.height)
+-            {
+-              surface_impl->unscaled_width = xevent->xconfigure.width;
+-              surface_impl->unscaled_height = xevent->xconfigure.height;
++              surface_impl->device_geometry.width = xevent->xconfigure.width;
++              surface_impl->device_geometry.height = xevent->xconfigure.height;
+ 
+               surface_impl->next_layout.configured_width = configured_width;
+               surface_impl->next_layout.configured_height = configured_height;
+@@ -998,6 +984,7 @@ gdk_x11_display_translate_event (GdkEventTranslator *translator,
+ 
+           gdk_x11_surface_update_popups (surface);
+           gdk_x11_surface_enter_leave_monitors (surface);
++          gdk_x11_surface_update_scale (surface);
+         }
+       break;
+ 
+@@ -2628,7 +2615,7 @@ gdk_x11_display_set_surface_scale (GdkDisplay *display,
+                                   int         scale)
+ {
+   GdkX11Screen *x11_screen;
+-  gboolean need_reread_settings = FALSE;
++  gboolean need_reread_settings;
+ 
+   g_return_if_fail (GDK_IS_X11_DISPLAY (display));
+ 
+@@ -2636,17 +2623,12 @@ gdk_x11_display_set_surface_scale (GdkDisplay *display,
+ 
+   x11_screen = GDK_X11_SCREEN (GDK_X11_DISPLAY (display)->screen);
+ 
+-  if (!x11_screen->fixed_surface_scale)
+-    {
+-      x11_screen->fixed_surface_scale = TRUE;
+-
+-      /* We treat screens with a window scale set differently when
+-       * reading xsettings, so we need to reread
+-       */
+-      need_reread_settings = TRUE;
+-    }
++  /* We treat screens with a window scale set differently when
++   * reading xsettings, so we need to reread
++   */
++  need_reread_settings = !x11_screen->fixed_surface_scale;
+ 
+-  _gdk_x11_screen_set_surface_scale (x11_screen, scale);
++  _gdk_x11_screen_set_surface_scale (x11_screen, scale, TRUE);
+ 
+   if (need_reread_settings)
+     _gdk_x11_settings_force_reread (x11_screen);
+@@ -2816,6 +2798,13 @@ gdk_x11_display_get_monitors (GdkDisplay *display)
+   return G_LIST_MODEL (self->monitors);
+ }
+ 
++static GdkMonitor *
++gdk_x11_display_get_monitor_at_surface (GdkDisplay *display,
++                                        GdkSurface *surface)
++{
++  return GDK_MONITOR (gdk_x11_surface_get_monitor (surface));
++}
++
+ /**
+  * gdk_x11_display_get_primary_monitor:
+  * @display: (type GdkX11Display): a `GdkDisplay`
+@@ -3070,6 +3059,7 @@ G_GNUC_END_IGNORE_DEPRECATIONS
+   display_class->get_default_seat = gdk_x11_display_get_default_seat;
+ 
+   display_class->get_monitors = gdk_x11_display_get_monitors;
++  display_class->get_monitor_at_surface = gdk_x11_display_get_monitor_at_surface;
+   display_class->get_setting = gdk_x11_display_get_setting;
+   display_class->set_cursor_theme = _gdk_x11_display_set_cursor_theme;
+ 
+diff --git a/gdk/x11/gdkdrag-x11.c b/gdk/x11/gdkdrag-x11.c
+index ce2772a..3898126 100644
+--- a/gdk/x11/gdkdrag-x11.c
++++ b/gdk/x11/gdkdrag-x11.c
+@@ -500,18 +500,17 @@ gdk_surface_cache_new (GdkDisplay *display)
+       GList *toplevel_windows, *list;
+       GdkSurface *surface;
+       GdkX11Surface *impl;
+-      int x, y, width, height;
+ 
+       toplevel_windows = gdk_x11_display_get_toplevel_windows (display);
+       for (list = toplevel_windows; list; list = list->next)
+         {
+           surface = GDK_SURFACE (list->data);
+ 	  impl = GDK_X11_SURFACE (surface);
+-          gdk_surface_get_geometry (surface, &x, &y, &width, &height);
+           gdk_surface_cache_add (result, GDK_SURFACE_XID (surface),
+-                                x * impl->surface_scale, y * impl->surface_scale, 
+-				width * impl->surface_scale, 
+-				height * impl->surface_scale,
++                                impl->device_geometry.x,
++                                impl->device_geometry.y,
++                                impl->device_geometry.width,
++                                impl->device_geometry.height,
+                                 gdk_surface_get_mapped (surface));
+         }
+       return result;
+@@ -1302,23 +1301,22 @@ gdk_x11_drag_find_surface (GdkDrag         *drag,
+                            int              y_root,
+                            GdkDragProtocol *protocol)
+ {
+-  GdkX11Screen *screen_x11;
+   GdkX11Drag *drag_x11 = GDK_X11_DRAG (drag);
++  GdkX11Surface *ipc_impl = GDK_X11_SURFACE (drag_x11->ipc_surface);
+   GdkSurfaceCache *window_cache;
+   GdkDisplay *display;
+   Window dest;
+   Window proxy;
+ 
+   display = gdk_drag_get_display (drag);
+-  screen_x11 = GDK_X11_SCREEN(GDK_X11_DISPLAY (display)->screen);
+ 
+   window_cache = drag_find_window_cache (drag_x11, display);
+ 
+   dest = get_client_window_at_coords (window_cache,
+                                       drag_surface && GDK_IS_X11_SURFACE (drag_surface) ?
+                                       GDK_SURFACE_XID (drag_surface) : None,
+-                                      x_root * screen_x11->surface_scale,
+-                                      y_root * screen_x11->surface_scale);
++                                      gdk_x11_scale_position_to_device (&ipc_impl->scale, x_root),
++                                      gdk_x11_scale_position_to_device (&ipc_impl->scale, y_root));
+ 
+   if (drag_x11->dest_xid != dest)
+     {
+@@ -1459,15 +1457,17 @@ gdk_x11_drag_drag_motion (GdkDrag         *drag,
+ 
+   if (drag_x11->proxy_xid)
+     {
+-      GdkDisplay *display = gdk_drag_get_display (drag);
+-      GdkX11Screen *screen_x11 = GDK_X11_SCREEN(GDK_X11_DISPLAY (display)->screen);
++      GdkX11Surface *ipc_impl = GDK_X11_SURFACE (drag_x11->ipc_surface);
+ 
+       if (drag_x11->drag_status == GDK_DRAG_STATUS_DRAG)
+         {
+           switch (drag_x11->protocol)
+             {
+             case GDK_DRAG_PROTO_XDND:
+-              xdnd_send_motion (drag_x11, x_root * screen_x11->surface_scale, y_root * screen_x11->surface_scale, suggested_action, time);
++              xdnd_send_motion (drag_x11,
++                                gdk_x11_scale_position_to_device (&ipc_impl->scale, x_root),
++                                gdk_x11_scale_position_to_device (&ipc_impl->scale, y_root),
++                                suggested_action, time);
+               break;
+ 
+             case GDK_DRAG_PROTO_ROOTWIN:
+@@ -1885,6 +1885,7 @@ _gdk_x11_surface_drag_begin (GdkSurface         *surface,
+   display = gdk_surface_get_display (surface);
+ 
+   ipc_surface = gdk_x11_drag_surface_new (display);
++  gdk_x11_surface_set_scale (ipc_surface, &GDK_X11_SURFACE (surface)->scale);
+ 
+   drag = (GdkDrag *) g_object_new (GDK_TYPE_X11_DRAG,
+                                    "surface", ipc_surface,
+@@ -1919,6 +1920,7 @@ _gdk_x11_surface_drag_begin (GdkSurface         *surface,
+   gdk_x11_surface_show (x11_drag->ipc_surface, FALSE);
+ 
+   x11_drag->drag_surface = gdk_x11_drag_surface_new (display);
++  gdk_x11_surface_set_scale (x11_drag->drag_surface, &GDK_X11_SURFACE (surface)->scale);
+ 
+   if (!drag_grab (drag))
+     {
+diff --git a/gdk/x11/gdkdrop-x11.c b/gdk/x11/gdkdrop-x11.c
+index 3dd9e2d..f0e1903 100644
+--- a/gdk/x11/gdkdrop-x11.c
++++ b/gdk/x11/gdkdrop-x11.c
+@@ -623,11 +623,23 @@ xdnd_leave_filter (GdkSurface   *surface,
+   return TRUE;
+ }
+ 
++static void
++get_drop_position (GdkX11Drop *drop_x11,
++                   GdkSurface *surface,
++                   double     *x,
++                   double     *y)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  double scale = gdk_x11_scale_to_double (&impl->scale);
++
++  *x = (drop_x11->last_x - impl->device_geometry.x) / scale;
++  *y = (drop_x11->last_y - impl->device_geometry.y) / scale;
++}
++
+ static gboolean
+ xdnd_position_filter (GdkSurface   *surface,
+                       const XEvent *xevent)
+ {
+-  GdkX11Surface *impl;
+   Window source_window = xevent->xclient.data.l[0];
+   gint16 x_root = xevent->xclient.data.l[2] >> 16;
+   gint16 y_root = xevent->xclient.data.l[2] & 0xffff;
+@@ -651,22 +663,25 @@ xdnd_position_filter (GdkSurface   *surface,
+   if ((drop != NULL) &&
+       (drop_x11->source_window == source_window))
+     {
++      double x, y;
++
+       surface = gdk_drop_get_surface (drop);
+-      impl = GDK_X11_SURFACE (surface);
+ 
+       drop_x11->suggested_action = xdnd_action_from_atom (display, action);
+       gdk_x11_drop_update_actions (drop_x11);
+ 
+-      drop_x11->last_x = x_root / impl->surface_scale;
+-      drop_x11->last_y = y_root / impl->surface_scale;
++      drop_x11->last_x = x_root;
++      drop_x11->last_y = y_root;
++
++      get_drop_position (drop_x11, surface, &x, &y);
+ 
+       if (drop_x11->enter_emitted)
+         {
+-          gdk_drop_emit_motion_event (drop, FALSE, drop_x11->last_x - impl->abs_x, drop_x11->last_y - impl->abs_y, time);
++          gdk_drop_emit_motion_event (drop, FALSE, x, y, time);
+         }
+       else
+         {
+-          gdk_drop_emit_enter_event (drop, FALSE, drop_x11->last_x - impl->abs_x, drop_x11->last_y - impl->abs_y, time);
++          gdk_drop_emit_enter_event (drop, FALSE, x, y, time);
+           drop_x11->enter_emitted = TRUE;
+         }
+     }
+@@ -699,10 +714,12 @@ xdnd_drop_filter (GdkSurface   *surface,
+       (drop_x11->source_window == source_window))
+     {
+       GdkSurface *s = gdk_drop_get_surface (drop);
+-      GdkX11Surface *si = GDK_X11_SURFACE (s);
++      double x, y;
++
+       gdk_x11_surface_set_user_time (s, time);
+ 
+-      gdk_drop_emit_drop_event (drop, FALSE, drop_x11->last_x - si->abs_x, drop_x11->last_y - si->abs_y, time);
++      get_drop_position (drop_x11, s, &x, &y);
++      gdk_drop_emit_drop_event (drop, FALSE, x, y, time);
+     }
+ 
+   return TRUE;
+diff --git a/gdk/x11/gdkmain-x11.c b/gdk/x11/gdkmain-x11.c
+index cdcce2a..6530c89 100644
+--- a/gdk/x11/gdkmain-x11.c
++++ b/gdk/x11/gdkmain-x11.c
+@@ -249,11 +249,11 @@ _gdk_x11_display_send_xevent (GdkDisplay *display,
+ 
+ void
+ _gdk_x11_region_get_xrectangles (const cairo_region_t *region,
+-                                 int              x_offset,
+-                                 int              y_offset,
+-                                 int              scale,
+-                                 XRectangle     **rects,
+-                                 int             *n_rects)
++                                 int                   x_offset,
++                                 int                   y_offset,
++                                 const GdkX11Scale    *scale,
++                                 XRectangle          **rects,
++                                 int                  *n_rects)
+ {
+   XRectangle *rectangles;
+   cairo_rectangle_int_t box;
+@@ -265,10 +265,13 @@ _gdk_x11_region_get_xrectangles (const cairo_region_t *region,
+   for (i = 0; i < n; i++)
+     {
+       cairo_region_get_rectangle (region, i, &box);
+-      rectangles[i].x = CLAMP ((box.x + x_offset) * scale, G_MINSHORT, G_MAXSHORT);
+-      rectangles[i].y = CLAMP ((box.y + y_offset) * scale, G_MINSHORT, G_MAXSHORT);
+-      rectangles[i].width = CLAMP (box.width * scale, G_MINSHORT, G_MAXSHORT);
+-      rectangles[i].height = CLAMP (box.height * scale, G_MINSHORT, G_MAXSHORT);
++      box.x += x_offset;
++      box.y += y_offset;
++      gdk_x11_scale_rect_to_device (scale, &box, &box);
++      rectangles[i].x = CLAMP (box.x, G_MINSHORT, G_MAXSHORT);
++      rectangles[i].y = CLAMP (box.y, G_MINSHORT, G_MAXSHORT);
++      rectangles[i].width = CLAMP (box.width, G_MINSHORT, G_MAXSHORT);
++      rectangles[i].height = CLAMP (box.height, G_MINSHORT, G_MAXSHORT);
+     }
+ 
+   *n_rects = n;
+diff --git a/gdk/x11/gdkmonitor-x11.c b/gdk/x11/gdkmonitor-x11.c
+index 2b33951..a130158 100644
+--- a/gdk/x11/gdkmonitor-x11.c
++++ b/gdk/x11/gdkmonitor-x11.c
+@@ -75,18 +75,52 @@ gdk_monitor_has_fullscreen_window (GdkMonitor *monitor)
+  *
+  * Deprecated: 4.18
+  */
++static void
++gdk_x11_monitor_device_rect_to_logical (GdkX11Monitor      *monitor,
++                                        const GdkRectangle *device_rect,
++                                        GdkRectangle       *logical_rect)
++{
++  GdkRectangle monitor_geometry;
++  int offset_x = device_rect->x - monitor->device_geometry.x;
++  int offset_y = device_rect->y - monitor->device_geometry.y;
++
++  gdk_monitor_get_geometry (GDK_MONITOR (monitor), &monitor_geometry);
++
++  logical_rect->x = monitor_geometry.x + gdk_x11_scale_position_from_device (&monitor->scale, offset_x);
++  logical_rect->y = monitor_geometry.y + gdk_x11_scale_position_from_device (&monitor->scale, offset_y);
++  logical_rect->width = gdk_x11_scale_size_from_device (&monitor->scale, device_rect->width);
++  logical_rect->height = gdk_x11_scale_size_from_device (&monitor->scale, device_rect->height);
++}
++
+ void
+ gdk_x11_monitor_get_workarea (GdkMonitor   *monitor,
+                               GdkRectangle *dest)
+ {
+-  GdkX11Screen *screen = GDK_X11_DISPLAY (monitor->display)->screen;
++  GdkX11Monitor *x11_monitor = GDK_X11_MONITOR (monitor);
++  GdkX11Screen *screen = GDK_X11_DISPLAY (GDK_MONITOR (monitor)->display)->screen;
+   GdkRectangle workarea;
+ 
+-  gdk_monitor_get_geometry (monitor, dest);
++  gdk_x11_monitor_get_device_workarea (x11_monitor, &workarea);
++
++  if (screen->has_per_monitor_scale)
++    gdk_x11_monitor_device_rect_to_logical (x11_monitor, &workarea, dest);
++  else
++    gdk_x11_scale_rect_from_device (&x11_monitor->scale, &workarea, dest);
++}
+ 
+-  if (_gdk_x11_screen_get_monitor_work_area (screen, monitor, &workarea))
++void
++gdk_x11_monitor_get_device_workarea (GdkX11Monitor *monitor,
++                                     GdkRectangle  *dest)
++{
++  GdkDisplay *display = GDK_MONITOR (monitor)->display;
++  GdkX11Screen *screen = GDK_X11_DISPLAY (display)->screen;
++  GdkRectangle workarea;
++
++  *dest = monitor->device_geometry;
++
++  if (_gdk_x11_screen_get_monitor_device_work_area (screen, monitor, &workarea))
+     {
+-      if (!gdk_monitor_has_fullscreen_window (monitor))
++      if (!gdk_monitor_has_fullscreen_window (GDK_MONITOR (monitor)))
+         *dest = workarea;
+     }
+   else
+@@ -97,16 +131,69 @@ gdk_x11_monitor_get_workarea (GdkMonitor   *monitor,
+        * but the primary monitor. Since that is where the 'desktop
+        * chrome' usually lives, this works ok in practice.
+        */
+-      if (monitor == gdk_x11_display_get_primary_monitor (monitor->display) &&
+-          !gdk_monitor_has_fullscreen_window (monitor))
++      if (GDK_MONITOR (monitor) == gdk_x11_display_get_primary_monitor (display) &&
++          !gdk_monitor_has_fullscreen_window (GDK_MONITOR (monitor)))
+         {
+-          gdk_x11_screen_get_work_area (screen, &workarea);
++          gdk_x11_screen_get_device_work_area (screen, &workarea);
+           if (gdk_rectangle_intersect (dest, &workarea, &workarea))
+             *dest = workarea;
+         }
+     }
+ }
+ 
++void
++gdk_x11_monitor_get_device_geometry (GdkX11Monitor *monitor,
++                                     GdkRectangle  *geometry)
++{
++  *geometry = monitor->device_geometry;
++}
++
++void
++gdk_x11_monitor_set_device_geometry (GdkX11Monitor      *monitor,
++                                     const GdkRectangle *geometry,
++                                     const GdkX11Scale  *scale)
++{
++  /* Only store the device rectangle here. update_monitor_logical_geometry()
++   * publishes all logical rectangles once discovery is complete, so observers
++   * never see provisional rectangles that still overlap because of per-monitor
++   * scaling. */
++  monitor->device_geometry = *geometry;
++  monitor->scale = *scale;
++
++  gdk_monitor_set_scale (GDK_MONITOR (monitor), gdk_x11_scale_to_double (scale));
++}
++
++GdkX11Monitor *
++gdk_x11_display_get_monitor_at_device_rect (GdkDisplay              *display,
++                                            const GdkRectangle      *rect,
++                                            GdkX11MonitorBoundsFunc  get_bounds)
++{
++  GListModel *monitors = gdk_display_get_monitors (display);
++  GdkX11Monitor *best_monitor = NULL;
++  int best_area = 0;
++  guint i;
++
++  for (i = 0; i < g_list_model_get_n_items (monitors); i++)
++    {
++      GdkX11Monitor *monitor = g_list_model_get_item (monitors, i);
++      GdkRectangle bounds;
++      GdkRectangle intersection;
++
++      get_bounds (monitor, &bounds);
++
++      if (gdk_rectangle_intersect (rect, &bounds, &intersection) &&
++          intersection.width * intersection.height > best_area)
++        {
++          best_area = intersection.width * intersection.height;
++          best_monitor = monitor;
++        }
++
++      g_object_unref (monitor);
++    }
++
++  return best_monitor;
++}
++
+ static void
+ gdk_x11_monitor_init (GdkX11Monitor *monitor)
+ {
+diff --git a/gdk/x11/gdkmonitor-x11.h b/gdk/x11/gdkmonitor-x11.h
+index c138f02..41e36df 100644
+--- a/gdk/x11/gdkmonitor-x11.h
++++ b/gdk/x11/gdkmonitor-x11.h
+@@ -22,6 +22,7 @@
+ #include <X11/Xlib.h>
+ 
+ #include "gdkmonitorprivate.h"
++#include "gdkscale-x11.h"
+ 
+ #include "gdkx11monitor.h"
+ 
+@@ -31,6 +32,8 @@ struct _GdkX11Monitor
+   GdkMonitor parent;
+ 
+   XID output;
++  GdkRectangle device_geometry;
++  GdkX11Scale scale;
+   guint add     : 1;
+   guint remove  : 1;
+ };
+@@ -39,3 +42,18 @@ struct _GdkX11MonitorClass {
+   GdkMonitorClass parent_class;
+ };
+ 
++typedef void (* GdkX11MonitorBoundsFunc) (GdkX11Monitor *monitor,
++                                          GdkRectangle  *bounds);
++
++void            gdk_x11_monitor_set_device_geometry        (GdkX11Monitor      *monitor,
++                                                            const GdkRectangle *geometry,
++                                                            const GdkX11Scale  *scale);
++void            gdk_x11_monitor_get_device_geometry        (GdkX11Monitor      *monitor,
++                                                            GdkRectangle       *geometry);
++void            gdk_x11_monitor_get_device_workarea        (GdkX11Monitor      *monitor,
++                                                            GdkRectangle       *workarea);
++
++GdkX11Monitor * gdk_x11_display_get_monitor_at_device_rect (GdkDisplay              *display,
++                                                            const GdkRectangle      *rect,
++                                                            GdkX11MonitorBoundsFunc  get_bounds);
++
+diff --git a/gdk/x11/gdkprivate-x11.h b/gdk/x11/gdkprivate-x11.h
+index 27f37f0..7e8f02e 100644
+--- a/gdk/x11/gdkprivate-x11.h
++++ b/gdk/x11/gdkprivate-x11.h
+@@ -80,7 +80,7 @@ cairo_region_t* _gdk_x11_xwindow_get_shape  (Display *xdisplay,
+ void     _gdk_x11_region_get_xrectangles   (const cairo_region_t  *region,
+                                             int                    x_offset,
+                                             int                    y_offset,
+-                                            int                    scale,
++                                            const GdkX11Scale     *scale,
+                                             XRectangle           **rects,
+                                             int                   *n_rects);
+ 
+diff --git a/gdk/x11/gdkscale-x11.h b/gdk/x11/gdkscale-x11.h
+new file mode 100644
+index 0000000..9706940
+--- /dev/null
++++ b/gdk/x11/gdkscale-x11.h
+@@ -0,0 +1,108 @@
++/* GDK - The GIMP Drawing Kit
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library. If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#pragma once
++
++#include "gdktypes.h"
++
++#include <math.h>
++
++#define GDK_X11_SCALE_DEFAULT_DPI 96
++
++typedef struct _GdkX11Scale GdkX11Scale;
++
++struct _GdkX11Scale
++{
++  int dpi;
++};
++
++#define GDK_X11_SCALE_INIT_DPI(dpi) (GdkX11Scale) { MAX ((dpi), GDK_X11_SCALE_DEFAULT_DPI) }
++#define GDK_X11_SCALE_INIT_INT(scale) GDK_X11_SCALE_INIT_DPI ((scale) * GDK_X11_SCALE_DEFAULT_DPI)
++
++static inline gboolean
++gdk_x11_scale_equal (const GdkX11Scale *a,
++                     const GdkX11Scale *b)
++{
++  return a->dpi == b->dpi;
++}
++
++static inline gboolean
++gdk_x11_scale_is_integer (const GdkX11Scale *self)
++{
++  return self->dpi % GDK_X11_SCALE_DEFAULT_DPI == 0;
++}
++
++static inline double
++gdk_x11_scale_to_double (const GdkX11Scale *self)
++{
++  return (double) self->dpi / GDK_X11_SCALE_DEFAULT_DPI;
++}
++
++static inline int
++gdk_x11_scale_position_to_device (const GdkX11Scale *self,
++                                  int                position)
++{
++  return ceil ((double) position * self->dpi / GDK_X11_SCALE_DEFAULT_DPI);
++}
++
++static inline int
++gdk_x11_scale_size_to_device (const GdkX11Scale *self,
++                              int                size)
++{
++  return floor ((double) size * self->dpi / GDK_X11_SCALE_DEFAULT_DPI);
++}
++
++static inline int
++gdk_x11_scale_position_from_device (const GdkX11Scale *self,
++                                    int                position)
++{
++  return floor ((double) position * GDK_X11_SCALE_DEFAULT_DPI / self->dpi);
++}
++
++static inline int
++gdk_x11_scale_size_from_device (const GdkX11Scale *self,
++                                int                size)
++{
++  return ceil ((double) size * GDK_X11_SCALE_DEFAULT_DPI / self->dpi);
++}
++
++static inline void
++gdk_x11_scale_rect_to_device (const GdkX11Scale  *self,
++                              const GdkRectangle *rect,
++                              GdkRectangle       *device_rect)
++{
++  int x = gdk_x11_scale_position_to_device (self, rect->x);
++  int y = gdk_x11_scale_position_to_device (self, rect->y);
++
++  device_rect->width = gdk_x11_scale_position_to_device (self, rect->x + rect->width) - x;
++  device_rect->height = gdk_x11_scale_position_to_device (self, rect->y + rect->height) - y;
++  device_rect->x = x;
++  device_rect->y = y;
++}
++
++static inline void
++gdk_x11_scale_rect_from_device (const GdkX11Scale  *self,
++                                const GdkRectangle *device_rect,
++                                GdkRectangle       *rect)
++{
++  int x = gdk_x11_scale_position_from_device (self, device_rect->x);
++  int y = gdk_x11_scale_position_from_device (self, device_rect->y);
++
++  rect->width = ceil ((double) (device_rect->x + device_rect->width) * GDK_X11_SCALE_DEFAULT_DPI / self->dpi) - x;
++  rect->height = ceil ((double) (device_rect->y + device_rect->height) * GDK_X11_SCALE_DEFAULT_DPI / self->dpi) - y;
++  rect->x = x;
++  rect->y = y;
++}
+diff --git a/gdk/x11/gdkscreen-x11.c b/gdk/x11/gdkscreen-x11.c
+index 8251133..7cd425f 100644
+--- a/gdk/x11/gdkscreen-x11.c
++++ b/gdk/x11/gdkscreen-x11.c
+@@ -180,9 +180,9 @@ get_current_desktop (GdkX11Screen *screen)
+ }
+ 
+ gboolean
+-_gdk_x11_screen_get_monitor_work_area (GdkX11Screen *x11_screen,
+-                                       GdkMonitor   *monitor,
+-                                       GdkRectangle *area)
++_gdk_x11_screen_get_monitor_device_work_area (GdkX11Screen  *x11_screen,
++                                              GdkX11Monitor *monitor,
++                                              GdkRectangle  *area)
+ {
+   Display *xdisplay;
+   Atom net_workareas;
+@@ -198,7 +198,6 @@ _gdk_x11_screen_get_monitor_work_area (GdkX11Screen *x11_screen,
+   gulong leftovers;
+   guchar *ret_workarea;
+   long *workareas;
+-  GdkRectangle geometry;
+   int i;
+ 
+   if (!gdk_x11_screen_supports_net_wm_hint (x11_screen,
+@@ -253,18 +252,17 @@ _gdk_x11_screen_get_monitor_work_area (GdkX11Screen *x11_screen,
+ 
+   workareas = (long *) ret_workarea;
+ 
+-  gdk_monitor_get_geometry (monitor, &geometry);
+-  *area = geometry;
++  *area = monitor->device_geometry;
+ 
+   for (i = 0; i < num / 4; i++)
+     {
+       GdkRectangle work_area;
+ 
+       work_area = (GdkRectangle) {
+-        .x = workareas[0] / x11_screen->surface_scale,
+-        .y = workareas[1] / x11_screen->surface_scale,
+-        .width = workareas[2] / x11_screen->surface_scale,
+-        .height = workareas[3] / x11_screen->surface_scale,
++        .x = workareas[0],
++        .y = workareas[1],
++        .width = workareas[2],
++        .height = workareas[3],
+       };
+ 
+       if (gdk_rectangle_intersect (area, &work_area, &work_area))
+@@ -279,8 +277,8 @@ _gdk_x11_screen_get_monitor_work_area (GdkX11Screen *x11_screen,
+ }
+ 
+ void
+-gdk_x11_screen_get_work_area (GdkX11Screen *x11_screen,
+-                              GdkRectangle *area)
++gdk_x11_screen_get_device_work_area (GdkX11Screen *x11_screen,
++                                     GdkRectangle *area)
+ {
+   Atom            workarea;
+   Atom            type;
+@@ -341,11 +339,6 @@ gdk_x11_screen_get_work_area (GdkX11Screen *x11_screen,
+   area->width = workareas[desktop * 4 + 2];
+   area->height = workareas[desktop * 4 + 3];
+ 
+-  area->x /= x11_screen->surface_scale;
+-  area->y /= x11_screen->surface_scale;
+-  area->width /= x11_screen->surface_scale;
+-  area->height /= x11_screen->surface_scale;
+-
+ out:
+   if (ret_workarea)
+     XFree (ret_workarea);
+@@ -434,6 +427,67 @@ translate_subpixel_order (int subpixel)
+     }
+ }
+ 
++#ifdef HAVE_RANDR
++static int
++get_output_dpi (GdkX11Screen *x11_screen,
++                RROutput      output)
++{
++  GdkDisplay *display = x11_screen->display;
++  Atom actual_type;
++  int actual_format;
++  unsigned long n_items;
++  unsigned long bytes_after;
++  unsigned char *prop = NULL;
++  int status;
++  long dpi = 0;
++
++  gdk_x11_display_error_trap_push (display);
++  status = XRRGetOutputProperty (x11_screen->xdisplay, output,
++                                 gdk_x11_get_xatom_by_name_for_display (display, "DPI"),
++                                 0, 1, False, False, AnyPropertyType,
++                                 &actual_type, &actual_format,
++                                 &n_items, &bytes_after, &prop);
++  gdk_x11_display_error_trap_pop_ignored (display);
++
++  if (status == Success && prop != NULL &&
++      (actual_type == XA_INTEGER || actual_type == XA_CARDINAL) &&
++      actual_format == 32 && n_items == 1)
++    dpi = *(long *) prop;
++
++  if (prop)
++    XFree (prop);
++
++  return dpi > 0 && dpi <= G_MAXSHORT ? dpi : 0;
++}
++#endif
++
++static GdkX11Scale
++get_default_scale (GdkX11Screen *x11_screen)
++{
++  /* Xft.dpi continues to scale fonts as it did before. Without a DPI
++   * property the surface scale stays the integer scale from GDK_SCALE or
++   * Gdk/WindowScalingFactor, so ordinary X11 setups are unaffected. */
++  return GDK_X11_SCALE_INIT_INT (x11_screen->surface_scale);
++}
++
++static GdkX11Scale
++get_output_scale (GdkX11Screen *x11_screen,
++                  XID           output)
++{
++#ifdef HAVE_RANDR
++  int dpi;
++
++  if (!x11_screen->fixed_surface_scale && output != None)
++    {
++      dpi = get_output_dpi (x11_screen, output);
++      if (dpi > 0)
++        return GDK_X11_SCALE_INIT_DPI (dpi);
++    }
++#endif
++
++  return x11_screen->default_scale;
++}
++
+ static gboolean
+ init_randr15 (GdkX11Screen *x11_screen)
+ {
+@@ -475,8 +529,7 @@ init_randr15 (GdkX11Screen *x11_screen)
+       RROutput output = rr_monitors[i].outputs[0];
+       XRROutputInfo *output_info;
+       GdkX11Monitor *monitor;
+-      GdkRectangle geometry;
+-      GdkRectangle newgeo;
++      GdkX11Scale scale;
+       char *name;
+       char *manufacturer = NULL;
+       int refresh_rate = 0;
+@@ -589,22 +642,23 @@ init_randr15 (GdkX11Screen *x11_screen)
+           g_list_store_append (x11_display->monitors, monitor);
+         }
+ 
+-      gdk_monitor_get_geometry (GDK_MONITOR (monitor), &geometry);
+       name = g_strndup (output_info->name, output_info->nameLen);
+-
+-      newgeo.x = rr_monitors[i].x / x11_screen->surface_scale;
+-      newgeo.y = rr_monitors[i].y / x11_screen->surface_scale;
+-      newgeo.width = rr_monitors[i].width / x11_screen->surface_scale;
+-      newgeo.height = rr_monitors[i].height / x11_screen->surface_scale;
+-
+-      gdk_monitor_set_geometry (GDK_MONITOR (monitor), &newgeo);
++      scale = get_output_scale (x11_screen, output);
++
++      gdk_x11_monitor_set_device_geometry (monitor,
++                                           &(GdkRectangle) {
++                                             rr_monitors[i].x,
++                                             rr_monitors[i].y,
++                                             rr_monitors[i].width,
++                                             rr_monitors[i].height
++                                           },
++                                           &scale);
+       gdk_monitor_set_physical_size (GDK_MONITOR (monitor),
+                                      rr_monitors[i].mwidth,
+                                      rr_monitors[i].mheight);
+       gdk_monitor_set_subpixel_layout (GDK_MONITOR (monitor),
+                                        translate_subpixel_order (output_info->subpixel_order));
+       gdk_monitor_set_refresh_rate (GDK_MONITOR (monitor), refresh_rate);
+-      gdk_monitor_set_scale_factor (GDK_MONITOR (monitor), x11_screen->surface_scale);
+       gdk_monitor_set_model (GDK_MONITOR (monitor), name);
+       gdk_monitor_set_connector (GDK_MONITOR (monitor), name);
+       gdk_monitor_set_manufacturer (GDK_MONITOR (monitor), manufacturer);
+@@ -711,9 +765,8 @@ init_randr13 (GdkX11Screen *x11_screen)
+ 	{
+ 	  GdkX11Monitor *monitor;
+           XRRCrtcInfo *crtc;
++          GdkX11Scale scale;
+           char *name;
+-          GdkRectangle geometry;
+-          GdkRectangle newgeo;
+           int j;
+           int refresh_rate = 0;
+ 
+@@ -750,22 +803,23 @@ init_randr13 (GdkX11Screen *x11_screen)
+               g_list_store_append (x11_display->monitors, monitor);
+             }
+ 
+-          gdk_monitor_get_geometry (GDK_MONITOR (monitor), &geometry);
+           name = g_strndup (output_info->name, output_info->nameLen);
+-
+-          newgeo.x = crtc->x / x11_screen->surface_scale;
+-          newgeo.y = crtc->y / x11_screen->surface_scale;
+-          newgeo.width = crtc->width / x11_screen->surface_scale;
+-          newgeo.height = crtc->height / x11_screen->surface_scale;
+-
+-          gdk_monitor_set_geometry (GDK_MONITOR (monitor), &newgeo);
++          scale = get_output_scale (x11_screen, output);
++
++          gdk_x11_monitor_set_device_geometry (monitor,
++                                               &(GdkRectangle) {
++                                                 crtc->x,
++                                                 crtc->y,
++                                                 crtc->width,
++                                                 crtc->height
++                                               },
++                                               &scale);
+           gdk_monitor_set_physical_size (GDK_MONITOR (monitor),
+                                          output_info->mm_width,
+                                          output_info->mm_height);
+           gdk_monitor_set_subpixel_layout (GDK_MONITOR (monitor),
+                                            translate_subpixel_order (output_info->subpixel_order));
+           gdk_monitor_set_refresh_rate (GDK_MONITOR (monitor), refresh_rate);
+-          gdk_monitor_set_scale_factor (GDK_MONITOR (monitor), x11_screen->surface_scale);
+           gdk_monitor_set_model (GDK_MONITOR (monitor), name);
+ 
+           g_free (name);
+@@ -836,6 +890,7 @@ init_no_multihead (GdkX11Screen *x11_screen)
+ {
+   GdkX11Display *x11_display = GDK_X11_DISPLAY (x11_screen->display);
+   GdkX11Monitor *monitor;
++  GdkX11Scale scale;
+   int width_mm, height_mm;
+   int width, height;
+   int i;
+@@ -866,9 +921,10 @@ init_no_multihead (GdkX11Screen *x11_screen)
+   width = WidthOfScreen (x11_screen->xscreen);
+   height = HeightOfScreen (x11_screen->xscreen);
+ 
+-  gdk_monitor_set_geometry (GDK_MONITOR (monitor), &(GdkRectangle) { 0, 0, width, height });
++  scale = get_output_scale (x11_screen, None);
++
++  gdk_x11_monitor_set_device_geometry (monitor, &(GdkRectangle) { 0, 0, width, height }, &scale);
+   gdk_monitor_set_physical_size (GDK_MONITOR (monitor), width_mm, height_mm);
+-  gdk_monitor_set_scale_factor (GDK_MONITOR (monitor), x11_screen->surface_scale);
+ 
+   x11_display->primary_monitor = 0;
+ 
+@@ -886,12 +942,189 @@ init_no_multihead (GdkX11Screen *x11_screen)
+     }
+ }
+ 
++static GdkRectangle
++monitor_logical_size (GdkX11Monitor *monitor)
++{
++  return (GdkRectangle) {
++    0, 0,
++    gdk_x11_scale_size_from_device (&monitor->scale, monitor->device_geometry.width),
++    gdk_x11_scale_size_from_device (&monitor->scale, monitor->device_geometry.height),
++  };
++}
++
++static gboolean
++rects_overlap (const GdkRectangle *a,
++               const GdkRectangle *b)
++{
++  return a->x < b->x + b->width &&
++         b->x < a->x + a->width &&
++         a->y < b->y + b->height &&
++         b->y < a->y + a->height;
++}
++
++static gboolean
++rect_is_before (const GdkRectangle *a,
++                const GdkRectangle *b)
++{
++  if (a->y != b->y)
++    return a->y < b->y;
++  return a->x < b->x;
++}
++
++/* The DPI property gives each output its own scale, so a single device to
++ * logical transform cannot be used for all of them. Lay the monitors out in
++ * device order instead and remove the extra device pixels of scaled monitors
++ * from the positions of their right and bottom neighbours. This keeps
++ * gdk_monitor_get_geometry() non-overlapping while adjacent outputs remain
++ * adjacent in the logical layout. */
++static void
++update_monitor_logical_geometry (GdkX11Screen *x11_screen)
++{
++  GdkX11Display *x11_display = GDK_X11_DISPLAY (x11_screen->display);
++  GListModel *monitors = G_LIST_MODEL (x11_display->monitors);
++  guint n = g_list_model_get_n_items (monitors);
++  GdkX11Monitor **items;
++  GdkRectangle *rects;
++  gboolean *placed;
++  guint i, j, done;
++
++  if (n == 0)
++    return;
++
++  x11_screen->has_per_monitor_scale = FALSE;
++
++  /* A uniform scale can be applied to the whole screen exactly like stock
++   * GTK does. This also covers GDK_SCALE and XSETTINGS window scaling, where
++   * the logical position must be the device position divided by the scale. */
++  {
++    GdkX11Scale common_scale = GDK_X11_SCALE_INIT_INT (1);
++    gboolean same_scale = TRUE;
++
++    for (i = 0; i < n; i++)
++      {
++        GdkX11Monitor *monitor = g_list_model_get_item (monitors, i);
++
++        if (i == 0)
++          common_scale = monitor->scale;
++        else if (!gdk_x11_scale_equal (&common_scale, &monitor->scale))
++          same_scale = FALSE;
++
++        g_object_unref (monitor);
++      }
++
++    if (same_scale)
++      {
++        for (i = 0; i < n; i++)
++          {
++            GdkX11Monitor *monitor = g_list_model_get_item (monitors, i);
++            GdkRectangle geometry;
++
++            gdk_x11_scale_rect_from_device (&common_scale,
++                                            &monitor->device_geometry,
++                                            &geometry);
++            gdk_monitor_set_geometry (GDK_MONITOR (monitor), &geometry);
++            g_object_unref (monitor);
++          }
++
++        return;
++      }
++  }
++
++  x11_screen->has_per_monitor_scale = TRUE;
++
++  items = g_new0 (GdkX11Monitor *, n);
++  rects = g_new0 (GdkRectangle, n);
++  placed = g_new0 (gboolean, n);
++
++  for (i = 0; i < n; i++)
++    {
++      GdkX11Monitor *monitor = g_list_model_get_item (monitors, i);
++      GdkRectangle size = monitor_logical_size (monitor);
++      int x = monitor->device_geometry.x;
++      int y = monitor->device_geometry.y;
++
++      for (j = 0; j < n; j++)
++        {
++          GdkX11Monitor *other;
++          GdkRectangle other_size;
++          int other_right, other_bottom;
++
++          if (j == i)
++            continue;
++
++          other = g_list_model_get_item (monitors, j);
++          other_size = monitor_logical_size (other);
++          other_right = other->device_geometry.x + other->device_geometry.width;
++          other_bottom = other->device_geometry.y + other->device_geometry.height;
++
++          if (other_right <= monitor->device_geometry.x &&
++              other->device_geometry.y < monitor->device_geometry.y + monitor->device_geometry.height &&
++              monitor->device_geometry.y < other_bottom)
++            x -= other->device_geometry.width - other_size.width;
++
++          if (other_bottom <= monitor->device_geometry.y &&
++              other->device_geometry.x < monitor->device_geometry.x + monitor->device_geometry.width &&
++              monitor->device_geometry.x < other_right)
++            y -= other->device_geometry.height - other_size.height;
++
++          g_object_unref (other);
++        }
++
++      items[i] = monitor;
++      rects[i] = (GdkRectangle) { x, y, size.width, size.height };
++    }
++
++  for (done = 0; done < n; done++)
++    {
++      guint best = G_MAXUINT;
++      gboolean moved = TRUE;
++
++      for (i = 0; i < n; i++)
++        {
++          if (!placed[i] && (best == G_MAXUINT || rect_is_before (&rects[i], &rects[best])))
++            best = i;
++        }
++
++      placed[best] = TRUE;
++
++      /* Scale differences can still make diagonal neighbours overlap. Move
++       * the monitor right until it no longer intersects anything already
++       * placed; this preserves logical sizes at the cost of a possible gap. */
++      while (moved)
++        {
++          moved = FALSE;
++          for (j = 0; j < n; j++)
++            {
++              if (!placed[j] || j == best)
++                continue;
++
++              if (rects_overlap (&rects[best], &rects[j]))
++                {
++                  rects[best].x = MAX (rects[best].x, rects[j].x + rects[j].width);
++                  moved = TRUE;
++                }
++            }
++        }
++
++      gdk_monitor_set_geometry (GDK_MONITOR (items[best]), &rects[best]);
++    }
++
++  for (i = 0; i < n; i++)
++    g_object_unref (items[i]);
++
++  g_free (items);
++  g_free (rects);
++  g_free (placed);
++}
++
+ static void
+ init_multihead (GdkX11Screen *screen)
+ {
+   if (!init_randr15 (screen) &&
+       !init_randr13 (screen))
+     init_no_multihead (screen);
++
++  update_monitor_logical_geometry (screen);
+ }
+ 
+ GdkX11Screen *
+@@ -924,6 +1157,8 @@ _gdk_x11_screen_new (GdkDisplay *display,
+   else
+     x11_screen->surface_scale = 1;
+ 
++  x11_screen->default_scale = get_default_scale (x11_screen);
++
+   init_randr_support (x11_screen);
+   init_multihead (x11_screen);
+ 
+@@ -932,34 +1167,20 @@ _gdk_x11_screen_new (GdkDisplay *display,
+ 
+ void
+ _gdk_x11_screen_set_surface_scale (GdkX11Screen *x11_screen,
+-				  int           scale)
++				  int           scale,
++				  gboolean      fixed)
+ {
+-  GdkX11Display *x11_display = GDK_X11_DISPLAY (x11_screen->display);
+-  GList *toplevels, *l;
+-  int i;
+-
+-  if (x11_screen->surface_scale == scale)
+-    return;
++  gboolean fixed_changed = x11_screen->fixed_surface_scale != fixed;
++  GdkX11Scale default_scale;
+ 
+   x11_screen->surface_scale = scale;
++  x11_screen->fixed_surface_scale = fixed;
+ 
+-  toplevels = gdk_x11_display_get_toplevel_windows (x11_screen->display);
+-
+-  for (l = toplevels; l != NULL; l = l->next)
+-    {
+-      GdkSurface *surface = l->data;
+-
+-      _gdk_x11_surface_set_surface_scale (surface, scale);
+-    }
+-
+-  for (i = 0; i < g_list_model_get_n_items (G_LIST_MODEL (x11_display->monitors)); i++)
+-    {
+-      GdkMonitor *monitor = g_list_model_get_item (G_LIST_MODEL (x11_display->monitors), i);
+-
+-      gdk_monitor_set_scale_factor (monitor, scale);
++  default_scale = get_default_scale (x11_screen);
++  if (!fixed_changed && gdk_x11_scale_equal (&default_scale, &x11_screen->default_scale))
++    return;
+ 
+-      g_object_unref (monitor);
+-    }
++  x11_screen->default_scale = default_scale;
+ 
+   /* We re-read the monitor sizes so we can apply the new scale */
+   process_monitors_change (x11_screen);
+@@ -988,7 +1209,12 @@ init_randr_support (GdkX11Screen *x11_screen)
+ static void
+ process_monitors_change (GdkX11Screen *screen)
+ {
++  GList *l;
++
+   init_multihead (screen);
++
++  for (l = gdk_x11_display_get_toplevel_windows (screen->display); l != NULL; l = l->next)
++    gdk_x11_surface_update_scale (l->data);
+ }
+ 
+ void
+diff --git a/gdk/x11/gdkscreen-x11.h b/gdk/x11/gdkscreen-x11.h
+index d6debc0..5de31f6 100644
+--- a/gdk/x11/gdkscreen-x11.h
++++ b/gdk/x11/gdkscreen-x11.h
+@@ -25,6 +25,9 @@
+ #include <X11/X.h>
+ #include <X11/Xlib.h>
+ 
++#include "gdkx11monitor.h"
++#include "gdkscale-x11.h"
++
+ G_BEGIN_DECLS
+ 
+ struct _GdkX11Screen
+@@ -39,6 +42,8 @@ struct _GdkX11Screen
+ 
+   int surface_scale;
+   gboolean fixed_surface_scale;
++  GdkX11Scale default_scale;
++  gboolean has_per_monitor_scale;
+ 
+   /* Xft resources for the display, used for default values for
+    * the Xft/ XSETTINGS
+@@ -91,11 +96,12 @@ void _gdk_x11_screen_get_edge_monitors      (GdkX11Screen *screen,
+                                              int          *left,
+                                              int          *right);
+ void _gdk_x11_screen_set_surface_scale      (GdkX11Screen *x11_screen,
+-                                             int           scale);
+-gboolean _gdk_x11_screen_get_monitor_work_area (GdkX11Screen *screen,
+-                                                GdkMonitor   *monitor,
+-                                                GdkRectangle *area);
+-void gdk_x11_screen_get_work_area           (GdkX11Screen *screen,
++                                             int           scale,
++                                             gboolean      fixed);
++gboolean _gdk_x11_screen_get_monitor_device_work_area (GdkX11Screen  *screen,
++                                                       GdkX11Monitor *monitor,
++                                                       GdkRectangle  *area);
++void gdk_x11_screen_get_device_work_area    (GdkX11Screen *screen,
+                                              GdkRectangle *area);
+ gboolean gdk_x11_screen_get_setting         (GdkX11Screen *screen,
+                                              const char   *name,
+diff --git a/gdk/x11/gdksurface-x11.c b/gdk/x11/gdksurface-x11.c
+index c58219b..bb8d9a3 100644
+--- a/gdk/x11/gdksurface-x11.c
++++ b/gdk/x11/gdksurface-x11.c
+@@ -40,6 +40,7 @@
+ #include "gdkeventsourceprivate.h"
+ #include "gdkdisplay-x11.h"
+ #include "gdkglcontext-x11.h"
++#include "gdkmonitor-x11.h"
+ #include "gdkprivate-x11.h"
+ #include "gdkprofilerprivate.h"
+ #include "gdktextureprivate.h"
+@@ -124,6 +125,8 @@ static void     gdk_x11_surface_toplevel_resize   (GdkSurface *surface,
+ static void gdk_x11_surface_set_geometry_hints (GdkSurface        *surface,
+                                                 const GdkGeometry *geometry,
+                                                 GdkSurfaceHints    geom_mask);
++static void gdk_x11_surface_set_input_region   (GdkSurface        *surface,
++                                                cairo_region_t    *input_region);
+ 
+ /* Return whether time1 is considered later than time2 as far as xserver
+  * time is concerned.  Accounts for wraparound.
+@@ -138,7 +141,7 @@ G_DEFINE_TYPE (GdkX11Surface, gdk_x11_surface, GDK_TYPE_SURFACE)
+ static void
+ gdk_x11_surface_init (GdkX11Surface *impl)
+ {
+-  impl->surface_scale = 1;
++  impl->scale = GDK_X11_SCALE_INIT_INT (1);
+   impl->frame_sync_enabled = TRUE;
+   impl->surface_is_on_monitor = NULL;
+   impl->gravity = GDK_GRAVITY_NORTH_WEST;
+@@ -182,29 +185,32 @@ _gdk_x11_surface_get_toplevel (GdkSurface *surface)
+  *   where necessary
+  */
+ static gboolean
+-gdk_x11_surface_update_size (GdkX11Surface *self,
+-                             int            width,
+-                             int            height,
+-                             int            scale)
++gdk_x11_surface_update_size (GdkX11Surface     *self,
++                             int                width,
++                             int                height,
++                             const GdkX11Scale *scale)
+ {
+   GdkSurface *surface = GDK_SURFACE (self);
+ 
+   if (surface->width == width &&
+       surface->height == height &&
+-      self->surface_scale == scale)
++      gdk_x11_scale_equal (&self->scale, scale))
+     return FALSE;
+ 
+   surface->width = width;
+   surface->height = height;
+-  self->surface_scale = scale;
++  self->scale = *scale;
+ 
+   _gdk_surface_update_size (surface);
+ 
+   if (self->cairo_surface)
+     {
+       cairo_xlib_surface_set_size (self->cairo_surface,
+-                                   self->unscaled_width, self->unscaled_height);
+-      cairo_surface_set_device_scale (self->cairo_surface, scale, scale);
++                                   self->device_geometry.width,
++                                   self->device_geometry.height);
++      cairo_surface_set_device_scale (self->cairo_surface,
++                                      gdk_x11_scale_to_double (scale),
++                                      gdk_x11_scale_to_double (scale));
+     }
+ 
+   gdk_surface_invalidate_rect (surface, NULL);
+@@ -212,6 +218,27 @@ gdk_x11_surface_update_size (GdkX11Surface *self,
+   return TRUE;
+ }
+ 
++static void
++set_frame_extents (GdkSurface *surface)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  Atom frame_extents;
++  gulong data[4];
++
++  data[0] = gdk_x11_scale_size_to_device (&impl->scale, impl->shadow_left);
++  data[1] = gdk_x11_scale_size_to_device (&impl->scale, impl->shadow_right);
++  data[2] = gdk_x11_scale_size_to_device (&impl->scale, impl->shadow_top);
++  data[3] = gdk_x11_scale_size_to_device (&impl->scale, impl->shadow_bottom);
++
++  frame_extents = gdk_x11_get_xatom_by_name_for_display (gdk_surface_get_display (surface),
++                                                         "_GTK_FRAME_EXTENTS");
++  XChangeProperty (GDK_SURFACE_XDISPLAY (surface),
++                   GDK_SURFACE_XID (surface),
++                   frame_extents, XA_CARDINAL,
++                   32, PropModeReplace,
++                   (guchar *) &data, 4);
++}
++
+ static void
+ update_shadow_size (GdkSurface *surface,
+                     int         shadow_left,
+@@ -220,8 +247,6 @@ update_shadow_size (GdkSurface *surface,
+                     int         shadow_bottom)
+ {
+   GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+-  Atom frame_extents;
+-  gulong data[4];
+ 
+   if (impl->shadow_left == shadow_left &&
+       impl->shadow_right == shadow_right &&
+@@ -234,23 +259,62 @@ update_shadow_size (GdkSurface *surface,
+   impl->shadow_top = shadow_top;
+   impl->shadow_bottom = shadow_bottom;
+ 
+-  data[0] = shadow_left * impl->surface_scale;
+-  data[1] = shadow_right * impl->surface_scale;
+-  data[2] = shadow_top * impl->surface_scale;
+-  data[3] = shadow_bottom * impl->surface_scale;
+-
+-  frame_extents = gdk_x11_get_xatom_by_name_for_display (gdk_surface_get_display (surface),
+-                                                         "_GTK_FRAME_EXTENTS");
+-  XChangeProperty (GDK_SURFACE_XDISPLAY (surface),
+-                   GDK_SURFACE_XID (surface),
+-                   frame_extents, XA_CARDINAL,
+-                   32, PropModeReplace,
+-                   (guchar *) &data, 4);
++  set_frame_extents (surface);
+ }
+ 
+ #define UPDATE_GEOMETRY TRUE
+ #define DONT_UPDATE_GEOMETRY FALSE
+ 
++static gboolean
++wm_controls_size (GdkSurface *surface)
++{
++  return (surface->state & (GDK_TOPLEVEL_STATE_FULLSCREEN |
++                            GDK_TOPLEVEL_STATE_MAXIMIZED |
++                            GDK_TOPLEVEL_STATE_TILED |
++                            GDK_TOPLEVEL_STATE_TOP_TILED |
++                            GDK_TOPLEVEL_STATE_RIGHT_TILED |
++                            GDK_TOPLEVEL_STATE_BOTTOM_TILED |
++                            GDK_TOPLEVEL_STATE_LEFT_TILED |
++                            GDK_TOPLEVEL_STATE_MINIMIZED)) != 0;
++}
++
++static gboolean
++min_size_follows_scale (GdkSurfaceHints geom_mask)
++{
++  return (geom_mask & GDK_HINT_MAX_SIZE) != 0;
++}
++
++static gboolean
++keeps_device_size_on_rescale (GdkSurface *surface)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  GdkToplevelX11 *toplevel = _gdk_x11_surface_get_toplevel (surface);
++
++  if (impl->override_redirect ||
++      impl->device_geometry.width <= 0 ||
++      impl->device_geometry.height <= 0)
++    return FALSE;
++
++  if (wm_controls_size (surface))
++    return TRUE;
++
++  return impl->was_viewable &&
++         toplevel != NULL &&
++         !min_size_follows_scale (toplevel->last_geometry_hints_mask);
++}
++
++static int
++clamp_to_unscaled_min_size (const GdkX11Scale *scale,
++                            int                size,
++                            int                min_size,
++                            int                configured_size)
++{
++  if (size != min_size || configured_size <= 0 || configured_size >= size)
++    return size;
++
++  return MAX (configured_size, gdk_x11_scale_size_from_device (scale, min_size));
++}
++
+ static gboolean
+ compute_toplevel_size (GdkSurface *surface,
+                        gboolean    update_geometry,
+@@ -258,19 +322,18 @@ compute_toplevel_size (GdkSurface *surface,
+                        int        *height)
+ {
+   GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+-  GdkDisplay *display = gdk_surface_get_display (surface);
+-  GdkMonitor *monitor;
++  GdkX11Monitor *monitor;
+   GdkToplevelSize size;
+   int bounds_width, bounds_height;
+ 
+-  monitor = gdk_display_get_monitor_at_surface (display, surface);
++  monitor = gdk_x11_surface_get_monitor (surface);
+   if (monitor)
+     {
+       GdkRectangle workarea;
+ 
+-      gdk_x11_monitor_get_workarea (monitor, &workarea);
+-      bounds_width = workarea.width;
+-      bounds_height = workarea.height;
++      gdk_x11_monitor_get_device_workarea (monitor, &workarea);
++      bounds_width = gdk_x11_scale_size_from_device (&impl->scale, workarea.width);
++      bounds_height = gdk_x11_scale_size_from_device (&impl->scale, workarea.height);
+     }
+   else
+     {
+@@ -310,14 +373,7 @@ compute_toplevel_size (GdkSurface *surface,
+       gdk_x11_surface_set_geometry_hints (surface, &geometry, mask);
+     }
+ 
+-  if (!(surface->state & (GDK_TOPLEVEL_STATE_FULLSCREEN |
+-                          GDK_TOPLEVEL_STATE_MAXIMIZED |
+-                          GDK_TOPLEVEL_STATE_TILED |
+-                          GDK_TOPLEVEL_STATE_TOP_TILED |
+-                          GDK_TOPLEVEL_STATE_RIGHT_TILED |
+-                          GDK_TOPLEVEL_STATE_BOTTOM_TILED |
+-                          GDK_TOPLEVEL_STATE_LEFT_TILED |
+-                          GDK_TOPLEVEL_STATE_MINIMIZED)) &&
++  if (!wm_controls_size (surface) &&
+       (!impl->next_layout.configure_pending || surface->resize_count > 0))
+     {
+       GdkToplevelX11 *toplevel = _gdk_x11_surface_get_toplevel (surface);
+@@ -326,6 +382,15 @@ compute_toplevel_size (GdkSurface *surface,
+ 
+       geometry = toplevel->last_geometry_hints;
+       mask = toplevel->last_geometry_hints_mask;
++      if ((mask & GDK_HINT_MIN_SIZE) && !min_size_follows_scale (mask))
++        {
++          size.width = clamp_to_unscaled_min_size (&impl->scale, size.width, size.min_width,
++                                                   impl->next_layout.configured_width);
++          size.height = clamp_to_unscaled_min_size (&impl->scale, size.height, size.min_height,
++                                                    impl->next_layout.configured_height);
++          geometry.min_width = gdk_x11_scale_size_from_device (&impl->scale, geometry.min_width);
++          geometry.min_height = gdk_x11_scale_size_from_device (&impl->scale, geometry.min_height);
++        }
+       gdk_surface_constrain_size (&geometry, mask,
+                                   size.width, size.height,
+                                   &size.width, &size.height);
+@@ -422,7 +487,7 @@ gdk_x11_surface_compute_size (GdkSurface *surface)
+           gdk_x11_surface_update_size (impl,
+                                        impl->next_layout.configured_width,
+                                        impl->next_layout.configured_height,
+-                                       impl->surface_scale);
++                                       &impl->scale);
+         }
+ 
+       impl->next_layout.surface_geometry_dirty = FALSE;
+@@ -440,7 +505,7 @@ gdk_x11_surface_compute_size (GdkSurface *surface)
+           gdk_x11_surface_update_size (impl,
+                                        impl->next_layout.configured_width,
+                                        impl->next_layout.configured_height,
+-                                       impl->surface_scale);
++                                       &impl->scale);
+         }
+ 
+       impl->next_layout.surface_geometry_dirty = FALSE;
+@@ -451,7 +516,7 @@ gdk_x11_surface_compute_size (GdkSurface *surface)
+       gdk_x11_surface_update_size (impl,
+                                    impl->next_layout.configured_width,
+                                    impl->next_layout.configured_height,
+-                                   impl->surface_scale);
++                                   &impl->scale);
+ 
+       impl->next_layout.surface_geometry_dirty = FALSE;
+     }
+@@ -883,8 +948,8 @@ setup_toplevel_window (GdkSurface *surface)
+    * correct value???
+    */
+   size_hints.flags = PSize;
+-  size_hints.width = surface->width * impl->surface_scale;
+-  size_hints.height = surface->height * impl->surface_scale;
++  size_hints.width = gdk_x11_scale_size_to_device (&impl->scale, surface->width);
++  size_hints.height = gdk_x11_scale_size_to_device (&impl->scale, surface->height);
+ 
+   XSetWMNormalHints (xdisplay, xid, &size_hints);
+ 
+@@ -1034,7 +1099,7 @@ gdk_x11_surface_constructed (GObject *object)
+   g_object_ref (surface);
+   _gdk_x11_display_add_window (display, &self->xid, surface);
+ 
+-  self->surface_scale = display_x11->screen->surface_scale;
++  self->scale = display_x11->screen->default_scale;
+ 
+   gdk_x11_surface_set_title (surface, get_default_title ());
+ 
+@@ -1526,32 +1591,77 @@ gdk_x11_surface_hide (GdkSurface *surface)
+   impl->glx_frame_counter = 0;
+ }
+ 
++void
++gdk_x11_surface_set_device_position (GdkSurface *surface,
++                                     int         x,
++                                     int         y)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++
++  impl->device_geometry.x = x;
++  impl->device_geometry.y = y;
++
++  if (surface->parent)
++    {
++      GdkX11Surface *parent_impl = GDK_X11_SURFACE (surface->parent);
++
++      surface->x = gdk_x11_scale_position_from_device (&parent_impl->scale,
++                                                       x - parent_impl->device_geometry.x);
++      surface->y = gdk_x11_scale_position_from_device (&parent_impl->scale,
++                                                       y - parent_impl->device_geometry.y);
++    }
++  else if (impl->override_redirect)
++    {
++      surface->x = gdk_x11_scale_position_from_device (&impl->scale, x);
++      surface->y = gdk_x11_scale_position_from_device (&impl->scale, y);
++    }
++}
++
++static void
++set_override_redirect_device_size (GdkSurface *surface,
++                                   int         width,
++                                   int         height)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++
++  impl->device_geometry.width = gdk_x11_scale_size_to_device (&impl->scale, width);
++  impl->device_geometry.height = gdk_x11_scale_size_to_device (&impl->scale, height);
++  impl->next_layout.configured_width = width;
++  impl->next_layout.configured_height = height;
++  impl->next_layout.surface_geometry_dirty = TRUE;
++  gdk_surface_request_layout (surface);
++}
++
++static void
++freeze_until_configured (GdkSurface *surface,
++                         int         width,
++                         int         height)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++
++  if (gdk_x11_scale_size_to_device (&impl->scale, width) != impl->device_geometry.width ||
++      gdk_x11_scale_size_to_device (&impl->scale, height) != impl->device_geometry.height)
++    {
++      surface->resize_count++;
++      if (surface->resize_count == 1)
++        gdk_surface_freeze_updates (surface);
++    }
++}
++
+ static inline void
+ x11_surface_move (GdkSurface *surface,
+-                  int         x,
+-                  int         y)
++                  int         device_x,
++                  int         device_y)
+ {
+   GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+ 
+   XMoveWindow (GDK_SURFACE_XDISPLAY (surface),
+                GDK_SURFACE_XID (surface),
+-               x * impl->surface_scale, y * impl->surface_scale);
++               device_x, device_y);
+ 
+   if (impl->override_redirect)
+     {
+-      impl->abs_x = x;
+-      impl->abs_y = y;
+-
+-      if (surface->parent)
+-        {
+-          surface->x = impl->abs_x - GDK_X11_SURFACE (surface->parent)->abs_x;
+-          surface->y = impl->abs_y - GDK_X11_SURFACE (surface->parent)->abs_y;
+-        }
+-      else
+-        {
+-          surface->x = x;
+-          surface->y = y;
+-        }
++      gdk_x11_surface_set_device_position (surface, device_x, device_y);
+ 
+       impl->next_layout.surface_geometry_dirty = TRUE;
+       gdk_surface_request_layout (surface);
+@@ -1575,33 +1685,19 @@ x11_surface_resize (GdkSurface *surface,
+ 
+   XResizeWindow (GDK_SURFACE_XDISPLAY (surface),
+                  GDK_SURFACE_XID (surface),
+-                 width * impl->surface_scale, height * impl->surface_scale);
++                 gdk_x11_scale_size_to_device (&impl->scale, width),
++                 gdk_x11_scale_size_to_device (&impl->scale, height));
+ 
+   if (impl->override_redirect)
+-    {
+-      impl->unscaled_width = width * impl->surface_scale;
+-      impl->unscaled_height = height * impl->surface_scale;
+-      impl->next_layout.configured_width = width;
+-      impl->next_layout.configured_height = height;
+-      impl->next_layout.surface_geometry_dirty = TRUE;
+-      gdk_surface_request_layout (surface);
+-    }
++    set_override_redirect_device_size (surface, width, height);
+   else
+-    {
+-      if (width * impl->surface_scale != impl->unscaled_width ||
+-          height * impl->surface_scale != impl->unscaled_height)
+-        {
+-          surface->resize_count++;
+-          if (surface->resize_count == 1)
+-            gdk_surface_freeze_updates (surface);
+-        }
+-    }
++    freeze_until_configured (surface, width, height);
+ }
+ 
+ static inline void
+ x11_surface_move_resize (GdkSurface *surface,
+-                         int         x,
+-                         int         y,
++                         int         device_x,
++                         int         device_y,
+                          int         width,
+                          int         height)
+ {
+@@ -1617,42 +1713,17 @@ x11_surface_move_resize (GdkSurface *surface,
+ 
+   XMoveResizeWindow (GDK_SURFACE_XDISPLAY (surface),
+                      GDK_SURFACE_XID (surface),
+-                     x * impl->surface_scale, y * impl->surface_scale,
+-                     width * impl->surface_scale, height * impl->surface_scale);
++                     device_x, device_y,
++                     gdk_x11_scale_size_to_device (&impl->scale, width),
++                     gdk_x11_scale_size_to_device (&impl->scale, height));
+ 
+   if (impl->override_redirect)
+     {
+-      impl->abs_x = x;
+-      impl->abs_y = y;
+-
+-      impl->unscaled_width = width * impl->surface_scale;
+-      impl->unscaled_height = height * impl->surface_scale;
+-      impl->next_layout.configured_width = width;
+-      impl->next_layout.configured_height = height;
+-      impl->next_layout.surface_geometry_dirty = TRUE;
+-      gdk_surface_request_layout (surface);
+-
+-      if (surface->parent)
+-        {
+-          surface->x = impl->abs_x - GDK_X11_SURFACE (surface->parent)->abs_x;
+-          surface->y = impl->abs_y - GDK_X11_SURFACE (surface->parent)->abs_y;
+-        }
+-      else
+-        {
+-          surface->x = x;
+-          surface->y = y;
+-        }
++      set_override_redirect_device_size (surface, width, height);
++      gdk_x11_surface_set_device_position (surface, device_x, device_y);
+     }
+   else
+-    {
+-      if (width * impl->surface_scale != impl->unscaled_width ||
+-          height * impl->surface_scale != impl->unscaled_height)
+-        {
+-          surface->resize_count++;
+-          if (surface->resize_count == 1)
+-            gdk_surface_freeze_updates (surface);
+-        }
+-    }
++    freeze_until_configured (surface, width, height);
+ }
+ 
+ static void
+@@ -1663,17 +1734,62 @@ gdk_x11_surface_move_resize (GdkSurface *surface,
+                              int         width,
+                              int         height)
+ {
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  int device_x = gdk_x11_scale_position_to_device (&impl->scale, x);
++  int device_y = gdk_x11_scale_position_to_device (&impl->scale, y);
++
+   if (with_move && (width < 0 && height < 0))
+-    x11_surface_move (surface, x, y);
++    x11_surface_move (surface, device_x, device_y);
+   else
+     {
+       if (with_move)
+-        x11_surface_move_resize (surface, x, y, width, height);
++        x11_surface_move_resize (surface, device_x, device_y, width, height);
+       else
+         x11_surface_resize (surface, width, height);
+     }
+ }
+ 
++static void
++gdk_x11_surface_get_device_geometry (GdkSurface   *surface,
++                                     GdkRectangle *geometry)
++{
++  Window root;
++  Window child;
++  int x;
++  int y;
++  guint width;
++  guint height;
++  guint border_width;
++  guint depth;
++
++  XGetGeometry (GDK_SURFACE_XDISPLAY (surface),
++                GDK_SURFACE_XID (surface),
++                &root, &x, &y, &width, &height, &border_width, &depth);
++
++  XTranslateCoordinates (GDK_SURFACE_XDISPLAY (surface),
++                         GDK_SURFACE_XID (surface),
++                         root, 0, 0, &x, &y, &child);
++
++  geometry->x = x + border_width;
++  geometry->y = y + border_width;
++  geometry->width = width;
++  geometry->height = height;
++}
++
++static void
++gdk_x11_surface_get_device_origin (GdkSurface *surface,
++                                   int        *x,
++                                   int        *y)
++{
++  Window child;
++
++  XTranslateCoordinates (GDK_SURFACE_XDISPLAY (surface),
++                         GDK_SURFACE_XID (surface),
++                         GDK_SURFACE_XROOTWIN (surface),
++                         0, 0, x, y,
++                         &child);
++}
++
+ static void
+ gdk_x11_surface_toplevel_resize (GdkSurface *surface,
+                                  int         width,
+@@ -1683,14 +1799,10 @@ gdk_x11_surface_toplevel_resize (GdkSurface *surface,
+   GdkRectangle geometry;
+   GdkRectangle new_geometry;
+ 
+-  gdk_surface_get_geometry (surface,
+-                            &geometry.x,
+-                            &geometry.y,
+-                            &geometry.width,
+-                            &geometry.height);
++  gdk_x11_surface_get_device_geometry (surface, &geometry);
+ 
+-  new_geometry.width = width;
+-  new_geometry.height = height;
++  new_geometry.width = gdk_x11_scale_size_to_device (&impl->scale, width);
++  new_geometry.height = gdk_x11_scale_size_to_device (&impl->scale, height);
+ 
+   switch (impl->gravity)
+     {
+@@ -1742,7 +1854,7 @@ gdk_x11_surface_toplevel_resize (GdkSurface *surface,
+       g_assert_not_reached ();
+     }
+ 
+-  x11_surface_move_resize (surface, new_geometry.x, new_geometry.y, new_geometry.width, new_geometry.height);
++  x11_surface_move_resize (surface, new_geometry.x, new_geometry.y, width, height);
+ }
+ 
+ void
+@@ -1753,6 +1865,48 @@ gdk_x11_surface_move (GdkSurface *surface,
+   gdk_x11_surface_move_resize (surface, TRUE, x, y, -1, -1);
+ }
+ 
++static GdkX11Monitor *
++get_popup_device_bounds (GdkSurface         *surface,
++                         const GdkRectangle *anchor_rect,
++                         GdkRectangle       *bounds)
++{
++  GdkX11Monitor *monitor;
++
++  monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display, anchor_rect,
++                                                        gdk_x11_monitor_get_device_workarea);
++  if (monitor)
++    {
++      gdk_x11_monitor_get_device_workarea (monitor, bounds);
++      return monitor;
++    }
++
++  monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display, anchor_rect,
++                                                        gdk_x11_monitor_get_device_geometry);
++  if (!monitor)
++    {
++      GListModel *monitors = gdk_display_get_monitors (surface->display);
++      monitor = g_list_model_get_item (monitors, 0);
++
++      /* An empty monitor list gives NULL here, and the caller passes the
++       * result to gdk_x11_monitor_get_device_geometry(), which dereferences
++       * it. gdk_surface_layout_popup_helper() ignores its monitor argument,
++       * so report no monitor and an empty constraint rectangle instead. */
++      if (!monitor)
++        {
++          bounds->x = 0;
++          bounds->y = 0;
++          bounds->width = 0;
++          bounds->height = 0;
++          return NULL;
++        }
++
++      g_object_unref (monitor);
++    }
++
++  gdk_x11_monitor_get_device_geometry (monitor, bounds);
++  return monitor;
++}
++
+ static void
+ gdk_x11_surface_layout_popup (GdkSurface     *surface,
+                               int             width,
+@@ -1760,29 +1914,32 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
+                               GdkPopupLayout *layout)
+ {
+   GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+-  GdkMonitor *monitor;
++  GdkX11Surface *parent_impl = GDK_X11_SURFACE (surface->parent);
++  GdkX11Monitor *monitor;
++  GdkRectangle anchor_rect;
++  GdkRectangle device_bounds;
+   GdkRectangle bounds;
+   GdkRectangle final_rect;
++  int parent_x, parent_y;
+   int x, y;
+ 
+-  monitor = gdk_surface_get_layout_monitor (surface, layout,
+-                                            gdk_x11_monitor_get_workarea);
+-  if (monitor)
+-    gdk_x11_monitor_get_workarea (monitor, &bounds);
+-  else
+-    {
+-      monitor = gdk_surface_get_layout_monitor (surface, layout,
+-                                                gdk_monitor_get_geometry);
++  gdk_x11_surface_get_device_origin (surface->parent, &parent_x, &parent_y);
+ 
+-      if (!monitor)
+-        {
+-          GListModel *monitors = gdk_display_get_monitors (surface->display);
+-          monitor = g_list_model_get_item (monitors, 0);
+-          g_object_unref (monitor);
+-        }
++  gdk_x11_scale_rect_to_device (&parent_impl->scale,
++                                gdk_popup_layout_get_anchor_rect (layout),
++                                &anchor_rect);
++  anchor_rect.x += parent_x;
++  anchor_rect.y += parent_y;
++  anchor_rect.width = MAX (1, anchor_rect.width);
++  anchor_rect.height = MAX (1, anchor_rect.height);
+ 
+-      gdk_monitor_get_geometry (monitor, &bounds);
+-    }
++  monitor = get_popup_device_bounds (surface, &anchor_rect, &device_bounds);
++
++  device_bounds.x -= parent_x;
++  device_bounds.y -= parent_y;
++  gdk_x11_scale_rect_from_device (&parent_impl->scale, &device_bounds, &bounds);
++  bounds.x += gdk_x11_scale_position_from_device (&parent_impl->scale, parent_x);
++  bounds.y += gdk_x11_scale_position_from_device (&parent_impl->scale, parent_y);
+ 
+   gdk_popup_layout_get_shadow_width (layout,
+                                      &impl->shadow_left,
+@@ -1797,30 +1954,20 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
+                                    impl->shadow_right,
+                                    impl->shadow_top,
+                                    impl->shadow_bottom,
+-                                   monitor,
++                                   GDK_MONITOR (monitor),
+                                    &bounds,
+                                    layout,
+                                    GDK_SURFACE_LAYOUT_POPUP_HELPER_DEFAULT,
+                                    &final_rect);
+ 
+-  gdk_surface_get_origin (surface->parent, &x, &y);
+-  x += final_rect.x;
+-  y += final_rect.y;
++  x = parent_impl->device_geometry.x + gdk_x11_scale_position_to_device (&parent_impl->scale, final_rect.x);
++  y = parent_impl->device_geometry.y + gdk_x11_scale_position_to_device (&parent_impl->scale, final_rect.y);
+ 
+   if (final_rect.width != surface->width ||
+       final_rect.height != surface->height)
+-    {
+-      gdk_x11_surface_move_resize (surface,
+-                                   TRUE,
+-                                   x,
+-                                   y,
+-                                   final_rect.width,
+-                                   final_rect.height);
+-    }
++    x11_surface_move_resize (surface, x, y, final_rect.width, final_rect.height);
+   else
+-    {
+-      gdk_x11_surface_move (surface, x, y);
+-    }
++    x11_surface_move (surface, x, y);
+ }
+ 
+ static void
+@@ -1863,6 +2010,7 @@ static void gdk_x11_surface_restack_toplevel (GdkSurface *surface,
+ void
+ gdk_x11_surface_update_popups (GdkSurface *parent)
+ {
++  GdkX11Surface *parent_impl = GDK_X11_SURFACE (parent);
+   GList *l;
+ 
+   for (l = parent->children; l; l = l->next)
+@@ -1874,10 +2022,12 @@ gdk_x11_surface_update_popups (GdkSurface *parent)
+       if (GDK_SURFACE_DESTROYED (popup))
+         continue;
+ 
+-      new_x = GDK_X11_SURFACE (parent)->abs_x + popup->x;
+-      new_y = GDK_X11_SURFACE (parent)->abs_y + popup->y;
++      new_x = parent_impl->device_geometry.x +
++              gdk_x11_scale_position_to_device (&parent_impl->scale, popup->x);
++      new_y = parent_impl->device_geometry.y +
++              gdk_x11_scale_position_to_device (&parent_impl->scale, popup->y);
+ 
+-      if (new_x != popup_impl->abs_x || new_y != popup_impl->abs_y)
++      if (new_x != popup_impl->device_geometry.x || new_y != popup_impl->device_geometry.y)
+         x11_surface_move (popup, new_x, new_y);
+       gdk_x11_surface_restack_toplevel (popup, parent, TRUE);
+     }
+@@ -1911,19 +2061,10 @@ void
+ gdk_x11_surface_check_monitor (GdkSurface *surface,
+                                GdkMonitor *monitor)
+ {
+-  GdkRectangle monitor_geometry;
+-  GdkRectangle surface_geometry;
+   gboolean is_on_monitor;
+ 
+-  gdk_monitor_get_geometry (monitor, &monitor_geometry);
+-  gdk_surface_get_geometry (surface,
+-                            &surface_geometry.x,
+-                            &surface_geometry.y,
+-                            &surface_geometry.width,
+-                            &surface_geometry.height);
+-
+-  is_on_monitor = gdk_rectangle_intersect (&surface_geometry,
+-                                           &monitor_geometry,
++  is_on_monitor = gdk_rectangle_intersect (&GDK_X11_SURFACE (surface)->device_geometry,
++                                           &GDK_X11_MONITOR (monitor)->device_geometry,
+                                            NULL);
+ 
+   gdk_x11_surface_set_is_on_monitor (surface, monitor, is_on_monitor);
+@@ -1945,17 +2086,44 @@ gdk_x11_surface_enter_leave_monitors (GdkSurface *surface)
+     }
+ }
+ 
++static gboolean
++has_shadow (GdkX11Surface *impl)
++{
++  return impl->shadow_left != 0 ||
++         impl->shadow_right != 0 ||
++         impl->shadow_top != 0 ||
++         impl->shadow_bottom != 0;
++}
++
+ void
+-_gdk_x11_surface_set_surface_scale (GdkSurface *surface,
+-				    int scale)
++gdk_x11_surface_set_scale (GdkSurface        *surface,
++                           const GdkX11Scale *scale)
+ {
+   GdkX11Surface *impl;
+   GdkToplevelX11 *toplevel;
+   GdkSurfaceHints geom_mask;
++  gboolean keep_device_size;
++  int width, height;
++  GList *l;
++
++  if (GDK_SURFACE_DESTROYED (surface))
++    return;
+ 
+   impl = GDK_X11_SURFACE (surface);
+ 
+-  if (!gdk_x11_surface_update_size (impl, surface->width, surface->height, scale))
++  keep_device_size = keeps_device_size_on_rescale (surface);
++  if (keep_device_size)
++    {
++      width = gdk_x11_scale_size_from_device (scale, impl->device_geometry.width);
++      height = gdk_x11_scale_size_from_device (scale, impl->device_geometry.height);
++    }
++  else
++    {
++      width = surface->width;
++      height = surface->height;
++    }
++
++  if (!gdk_x11_surface_update_size (impl, width, height, scale))
+     return;
+ 
+   toplevel = _gdk_x11_surface_get_toplevel (surface);
+@@ -1969,23 +2137,149 @@ _gdk_x11_surface_set_surface_scale (GdkSurface *surface,
+                                             geom_mask);
+     }
+ 
+-  if (impl->override_redirect)
++  if (GDK_IS_TOPLEVEL (surface) && has_shadow (impl))
++    set_frame_extents (surface);
++
++  gdk_x11_surface_set_input_region (surface, surface->input_region);
++  gdk_surface_update_opaque_region (surface);
++
++  if (keep_device_size)
++    {
++      impl->next_layout.configured_width = width;
++      impl->next_layout.configured_height = height;
++      impl->next_layout.configure_pending = TRUE;
++      gdk_surface_request_layout (surface);
++    }
++  else if (impl->device_geometry.width > 0 && impl->device_geometry.height > 0)
+     {
+-      impl->unscaled_width = surface->width * impl->surface_scale;
+-      impl->unscaled_height = surface->height * impl->surface_scale;
++      x11_surface_resize (surface, width, height);
+     }
+ 
+-  XResizeWindow (GDK_SURFACE_XDISPLAY (surface),
+-                 GDK_SURFACE_XID (surface),
+-                 surface->width * impl->surface_scale,
+-                 surface->height * impl->surface_scale);
++  for (l = surface->children; l != NULL; l = l->next)
++    gdk_x11_surface_set_scale (l->data, scale);
+ 
+-  gdk_surface_invalidate_rect (surface, NULL);
++  gdk_x11_surface_update_popups (surface);
+ 
+   g_object_notify (G_OBJECT (surface), "scale-factor");
+   g_object_notify (G_OBJECT (surface), "scale");
+ }
+ 
++GdkX11Monitor *
++gdk_x11_surface_get_monitor (GdkSurface *surface)
++{
++  GHashTable *visited;
++  GdkSurface *current;
++  GdkX11Monitor *monitor;
++  Window root;
++  Window child;
++  int root_x, root_y;
++  int win_x, win_y;
++  unsigned int mask = 0;
++
++  /* Walk the parent/transient-for chain iteratively. Recursing over it lets a
++   * transient-for cycle (which a client can build through
++   * gdk_toplevel_set_transient_for()) overflow the stack. */
++  visited = g_hash_table_new (g_direct_hash, g_direct_equal);
++
++  for (current = surface; current != NULL; )
++    {
++      if (g_hash_table_contains (visited, current))
++        break;
++
++      g_hash_table_add (visited, current);
++
++      monitor = gdk_x11_display_get_monitor_at_device_rect (current->display,
++                                                            &GDK_X11_SURFACE (current)->device_geometry,
++                                                            gdk_x11_monitor_get_device_geometry);
++      if (monitor)
++        {
++          g_hash_table_unref (visited);
++          return monitor;
++        }
++
++      if (current->parent)
++        current = current->parent;
++      else if (current->transient_for)
++        current = current->transient_for;
++      else
++        current = NULL;
++    }
++
++  g_hash_table_unref (visited);
++
++  if (!XQueryPointer (GDK_SURFACE_XDISPLAY (surface),
++                      GDK_SURFACE_XROOTWIN (surface),
++                      &root, &child,
++                      &root_x, &root_y,
++                      &win_x, &win_y,
++                      &mask))
++    return NULL;
++
++  return gdk_x11_display_get_monitor_at_device_rect (surface->display,
++                                                     &(GdkRectangle) { root_x, root_y, 1, 1 },
++                                                     gdk_x11_monitor_get_device_geometry);
++}
++
++static gboolean
++rescaled_surface_stays_on_scale (GdkSurface    *surface,
++                                 GdkX11Monitor *monitor)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  GdkX11Monitor *rescaled_monitor;
++  GdkRectangle rescaled_geometry;
++
++  if (keeps_device_size_on_rescale (surface))
++    return TRUE;
++
++  rescaled_geometry = impl->device_geometry;
++  rescaled_geometry.width = gdk_x11_scale_size_to_device (&monitor->scale, surface->width);
++  rescaled_geometry.height = gdk_x11_scale_size_to_device (&monitor->scale, surface->height);
++
++  rescaled_monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
++                                                                 &rescaled_geometry,
++                                                                 gdk_x11_monitor_get_device_geometry);
++  return rescaled_monitor != NULL && gdk_x11_scale_equal (&rescaled_monitor->scale, &monitor->scale);
++}
++
++void
++gdk_x11_surface_update_scale (GdkSurface *surface)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  GdkX11Monitor *monitor;
++
++  if (!GDK_IS_TOPLEVEL (surface) || !impl->viewable)
++    return;
++
++  monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
++                                                        &impl->device_geometry,
++                                                        gdk_x11_monitor_get_device_geometry);
++  if (monitor == NULL || gdk_x11_scale_equal (&monitor->scale, &impl->scale))
++    return;
++
++  if (!rescaled_surface_stays_on_scale (surface, monitor))
++    return;
++
++  gdk_x11_surface_set_scale (surface, &monitor->scale);
++}
++
++void
++gdk_x11_surface_set_viewable (GdkSurface *surface,
++                              gboolean    viewable)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  int x, y;
++
++  impl->viewable = viewable;
++
++  if (!viewable || !GDK_IS_TOPLEVEL (surface))
++    return;
++
++  gdk_x11_surface_get_device_origin (surface, &x, &y);
++  gdk_x11_surface_set_device_position (surface, x, y);
++  gdk_x11_surface_update_scale (surface);
++  impl->was_viewable = TRUE;
++}
++
+ void
+ gdk_x11_surface_raise (GdkSurface *surface)
+ {
+@@ -2407,22 +2701,31 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
+   if (geom_mask & GDK_HINT_MIN_SIZE)
+     {
+       size_hints.flags |= PMinSize;
+-      size_hints.min_width = geometry->min_width * impl->surface_scale;
+-      size_hints.min_height = geometry->min_height * impl->surface_scale;
++      if (min_size_follows_scale (geom_mask))
++        {
++          size_hints.min_width = gdk_x11_scale_size_to_device (&impl->scale, geometry->min_width);
++          size_hints.min_height = gdk_x11_scale_size_to_device (&impl->scale, geometry->min_height);
++        }
++      else
++        {
++          size_hints.min_width = geometry->min_width;
++          size_hints.min_height = geometry->min_height;
++        }
+     }
+ 
+   if (geom_mask & GDK_HINT_MAX_SIZE)
+     {
+       size_hints.flags |= PMaxSize;
+-      size_hints.max_width = MAX (geometry->max_width, 1) * impl->surface_scale;
+-      size_hints.max_height = MAX (geometry->max_height, 1) * impl->surface_scale;
++      size_hints.max_width = gdk_x11_scale_size_to_device (&impl->scale, MAX (geometry->max_width, 1));
++      size_hints.max_height = gdk_x11_scale_size_to_device (&impl->scale, MAX (geometry->max_height, 1));
+     }
+ 
+-  else if (impl->surface_scale > 1)
++  else if (gdk_x11_scale_is_integer (&impl->scale) &&
++           gdk_x11_scale_size_to_device (&impl->scale, 1) > 1)
+     {
+       size_hints.flags |= PResizeInc;
+-      size_hints.width_inc = impl->surface_scale;
+-      size_hints.height_inc = impl->surface_scale;
++      size_hints.width_inc = gdk_x11_scale_size_to_device (&impl->scale, 1);
++      size_hints.height_inc = gdk_x11_scale_size_to_device (&impl->scale, 1);
+     }
+ 
+   /* FIXME: Would it be better to delete this property if
+@@ -2466,15 +2769,15 @@ gdk_surface_get_geometry_hints (GdkSurface      *surface,
+   if (size_hints->flags & PMinSize)
+     {
+       *geom_mask |= GDK_HINT_MIN_SIZE;
+-      geometry->min_width = size_hints->min_width / impl->surface_scale;
+-      geometry->min_height = size_hints->min_height / impl->surface_scale;
++      geometry->min_width = gdk_x11_scale_size_from_device (&impl->scale, size_hints->min_width);
++      geometry->min_height = gdk_x11_scale_size_from_device (&impl->scale, size_hints->min_height);
+     }
+ 
+   if (size_hints->flags & PMaxSize)
+     {
+       *geom_mask |= GDK_HINT_MAX_SIZE;
+-      geometry->max_width = MAX (size_hints->max_width, 1) / impl->surface_scale;
+-      geometry->max_height = MAX (size_hints->max_height, 1) / impl->surface_scale;
++      geometry->max_width = gdk_x11_scale_size_from_device (&impl->scale, MAX (size_hints->max_width, 1));
++      geometry->max_height = gdk_x11_scale_size_from_device (&impl->scale, MAX (size_hints->max_height, 1));
+     }
+ 
+   XFree (size_hints);
+@@ -2682,35 +2985,22 @@ gdk_x11_surface_get_geometry (GdkSurface *surface,
+                              int       *height)
+ {
+   GdkX11Surface *impl;
+-  Window root;
+-  Window child;
+-  int tx;
+-  int ty;
+-  guint twidth;
+-  guint theight;
+-  guint tborder_width;
+-  guint tdepth;
++  GdkRectangle geometry;
+ 
+   if (!GDK_SURFACE_DESTROYED (surface))
+     {
+       impl = GDK_X11_SURFACE (surface);
+ 
+-      XGetGeometry (GDK_SURFACE_XDISPLAY (surface),
+-		    GDK_SURFACE_XID (surface),
+-		    &root, &tx, &ty, &twidth, &theight, &tborder_width, &tdepth);
+-
+-      XTranslateCoordinates (GDK_SURFACE_XDISPLAY (surface),
+-                             GDK_SURFACE_XID (surface),
+-                             root, 0, 0, &tx, &ty, &child);
++      gdk_x11_surface_get_device_geometry (surface, &geometry);
+ 
+       if (x)
+-	*x = (tx + tborder_width) / impl->surface_scale;
++	*x = gdk_x11_scale_position_from_device (&impl->scale, geometry.x);
+       if (y)
+-	*y = (ty + tborder_width) / impl->surface_scale;
++	*y = gdk_x11_scale_position_from_device (&impl->scale, geometry.y);
+       if (width)
+-	*width = twidth / impl->surface_scale;
++	*width = gdk_x11_scale_size_from_device (&impl->scale, geometry.width);
+       if (height)
+-	*height = theight / impl->surface_scale;
++	*height = gdk_x11_scale_size_from_device (&impl->scale, geometry.height);
+     }
+ }
+ 
+@@ -2722,20 +3012,33 @@ gdk_x11_surface_get_root_coords (GdkSurface *surface,
+ 				int       *root_y)
+ {
+   GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+-  Window child;
+-  int tx;
+-  int ty;
++  int origin_x;
++  int origin_y;
+ 
+-  XTranslateCoordinates (GDK_SURFACE_XDISPLAY (surface),
+-                         GDK_SURFACE_XID (surface),
+-                         GDK_SURFACE_XROOTWIN (surface),
+-                         x * impl->surface_scale, y * impl->surface_scale, &tx, &ty,
+-                         &child);
++  gdk_x11_surface_get_device_origin (surface, &origin_x, &origin_y);
+ 
+   if (root_x)
+-    *root_x = tx / impl->surface_scale;
++    *root_x = gdk_x11_scale_position_from_device (&impl->scale, origin_x) + x;
+   if (root_y)
+-    *root_y = ty / impl->surface_scale;
++    *root_y = gdk_x11_scale_position_from_device (&impl->scale, origin_y) + y;
++}
++
++static void
++gdk_x11_surface_get_device_root_coords (GdkSurface *surface,
++                                        double      x,
++                                        double      y,
++                                        int        *root_x,
++                                        int        *root_y)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  double scale = gdk_x11_scale_to_double (&impl->scale);
++  int origin_x;
++  int origin_y;
++
++  gdk_x11_surface_get_device_origin (surface, &origin_x, &origin_y);
++
++  *root_x = origin_x + round (x * scale);
++  *root_y = origin_y + round (y * scale);
+ }
+ 
+ static void
+@@ -2772,18 +3075,15 @@ gdk_x11_surface_get_frame_extents (GdkSurface    *surface,
+   impl = GDK_X11_SURFACE (surface);
+ 
+   /* Refine our fallback answer a bit using local information */
+-  rect->x = impl->abs_x;
+-  rect->y = impl->abs_y;
++  rect->x = gdk_x11_scale_position_from_device (&impl->scale, impl->device_geometry.x);
++  rect->y = gdk_x11_scale_position_from_device (&impl->scale, impl->device_geometry.y);
+   rect->width = surface->width;
+   rect->height = surface->height;
+ 
+   if (GDK_SURFACE_DESTROYED (surface) || impl->override_redirect)
+     return;
+ 
+-  rect->x *= impl->surface_scale;
+-  rect->y *= impl->surface_scale;
+-  rect->width *= impl->surface_scale;
+-  rect->height *= impl->surface_scale;
++  *rect = impl->device_geometry;
+ 
+   nvroots = 0;
+   vroots = NULL;
+@@ -2900,14 +3200,7 @@ gdk_x11_surface_get_frame_extents (GdkSurface    *surface,
+   if (vroots)
+     XFree (vroots);
+ 
+-  /* Here we extend the size to include the extra pixels if we round x/y down
+-     as well as round the size up when we divide by scale so that the returned
+-     size is guaranteed to cover the real pixels, but it may overshoot a bit
+-     in case the window is not positioned/sized according to the scale */
+-  rect->width = (rect->width + rect->x % impl->surface_scale + impl->surface_scale - 1) / impl->surface_scale;
+-  rect->height = (rect->height + rect->y % impl->surface_scale + impl->surface_scale - 1) / impl->surface_scale;
+-  rect->x = rect->x / impl->surface_scale;
+-  rect->y = rect->y / impl->surface_scale;
++  gdk_x11_scale_rect_from_device (&impl->scale, rect, rect);
+   gdk_x11_display_error_trap_pop_ignored (display);
+ }
+ 
+@@ -2955,7 +3248,7 @@ gdk_x11_surface_set_input_region (GdkSurface     *surface,
+       XRectangle *xrects = NULL;
+ 
+       _gdk_x11_region_get_xrectangles (input_region,
+-                                       0, 0, impl->surface_scale,
++                                       0, 0, &impl->scale,
+                                        &xrects, &n_rects);
+ 
+       XShapeCombineRectangles (GDK_SURFACE_XDISPLAY (surface),
+@@ -3487,13 +3780,12 @@ static void
+ gdk_x11_surface_fullscreen_on_monitor (GdkSurface  *surface,
+                                       GdkMonitor *monitor)
+ {
+-  GdkRectangle geom;
++  GdkX11Monitor *x11_monitor = GDK_X11_MONITOR (monitor);
+ 
+   if (GDK_SURFACE_DESTROYED (surface))
+     return;
+ 
+-  gdk_monitor_get_geometry (monitor, &geom);
+-  gdk_x11_surface_move (surface, geom.x, geom.y);
++  x11_surface_move (surface, x11_monitor->device_geometry.x, x11_monitor->device_geometry.y);
+ 
+   surface->fullscreen_mode = GDK_FULLSCREEN_ON_CURRENT_MONITOR;
+   g_object_notify (G_OBJECT (surface), "fullscreen-mode");
+@@ -3847,7 +4139,6 @@ wmspec_send_message (GdkDisplay *display,
+                      int         action,
+                      int         button)
+ {
+-  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+   XClientMessageEvent xclient;
+ 
+   memset (&xclient, 0, sizeof (xclient));
+@@ -3856,8 +4147,8 @@ wmspec_send_message (GdkDisplay *display,
+   xclient.message_type =
+     gdk_x11_get_xatom_by_name_for_display (display, "_NET_WM_MOVERESIZE");
+   xclient.format = 32;
+-  xclient.data.l[0] = root_x * impl->surface_scale;
+-  xclient.data.l[1] = root_y * impl->surface_scale;
++  xclient.data.l[0] = root_x;
++  xclient.data.l[1] = root_y;
+   xclient.data.l[2] = action;
+   xclient.data.l[3] = button;
+   xclient.data.l[4] = 1;  /* source indication */
+@@ -4219,6 +4510,7 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+   GdkDisplay *display = gdk_x11_lookup_xdisplay (event->xany.display);
+   MoveResizeData *mv_resize = get_move_resize_data (display, FALSE);
+   GdkX11Surface *impl;
++  double scale;
+ 
+   if (!mv_resize || !mv_resize->moveresize_surface)
+     {
+@@ -4227,6 +4519,7 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+     }
+ 
+   impl = GDK_X11_SURFACE (mv_resize->moveresize_surface);
++  scale = gdk_x11_scale_to_double (&impl->scale);
+ 
+   if (mv_resize->moveresize_button != 0)
+     button_mask = GDK_BUTTON1_MASK << (mv_resize->moveresize_button - 1);
+@@ -4248,8 +4541,8 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+         break;
+ 
+       update_pos (mv_resize,
+-                  event->xmotion.x_root / impl->surface_scale,
+-                  event->xmotion.y_root / impl->surface_scale);
++                  event->xmotion.x_root / scale,
++                  event->xmotion.y_root / scale);
+ 
+       /* This should never be triggered in normal cases, but in the
+        * case where the drag started without an implicit grab being
+@@ -4260,22 +4553,22 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+       if ((event->xmotion.state & button_mask) == 0)
+         {
+           check_maximize (mv_resize,
+-                          event->xmotion.x_root / impl->surface_scale,
+-                          event->xmotion.y_root / impl->surface_scale);
++                          event->xmotion.x_root / scale,
++                          event->xmotion.y_root / scale);
+           finish_drag (mv_resize);
+         }
+       break;
+ 
+     case ButtonRelease:
+       update_pos (mv_resize,
+-                  event->xbutton.x_root / impl->surface_scale,
+-                  event->xbutton.y_root / impl->surface_scale);
++                  event->xbutton.x_root / scale,
++                  event->xbutton.y_root / scale);
+ 
+       if (event->xbutton.button == mv_resize->moveresize_button)
+         {
+           check_maximize (mv_resize,
+-                          event->xmotion.x_root / impl->surface_scale,
+-                          event->xmotion.y_root / impl->surface_scale);
++                          event->xmotion.x_root / scale,
++                          event->xmotion.y_root / scale);
+           finish_drag (mv_resize);
+         }
+       break;
+@@ -4289,24 +4582,24 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+         switch (ev->evtype)
+           {
+           case XI_Motion:
+-            update_pos (mv_resize, xev->root_x / impl->surface_scale, xev->root_y / impl->surface_scale);
++            update_pos (mv_resize, xev->root_x / scale, xev->root_y / scale);
+             state = _gdk_x11_device_xi2_translate_state (&xev->mods, &xev->buttons, &xev->group);
+             if ((state & button_mask) == 0)
+               {
+                 check_maximize (mv_resize,
+-                                xev->root_x / impl->surface_scale,
+-                                xev->root_y / impl->surface_scale);
++                                xev->root_x / scale,
++                                xev->root_y / scale);
+                 finish_drag (mv_resize);
+               }
+             break;
+ 
+           case XI_ButtonRelease:
+-            update_pos (mv_resize, xev->root_x / impl->surface_scale, xev->root_y / impl->surface_scale);
++            update_pos (mv_resize, xev->root_x / scale, xev->root_y / scale);
+             if (xev->detail == mv_resize->moveresize_button)
+               {
+                 check_maximize (mv_resize,
+-                                xev->root_x / impl->surface_scale,
+-                                xev->root_y / impl->surface_scale);
++                                xev->root_x / scale,
++                                xev->root_y / scale);
+                 finish_drag (mv_resize);
+               }
+             break;
+@@ -4489,13 +4782,17 @@ gdk_x11_toplevel_begin_resize (GdkToplevel    *toplevel,
+   if (GDK_SURFACE_DESTROYED (surface))
+     return;
+ 
+-  gdk_x11_surface_get_root_coords (surface, x, y, &root_x, &root_y);
+-
+   /* Avoid EWMH for touch devices */
+   if (_should_perform_ewmh_drag (surface, device))
+-    wmspec_resize_drag (surface, edge, device, button, root_x, root_y, timestamp);
++    {
++      gdk_x11_surface_get_device_root_coords (surface, x, y, &root_x, &root_y);
++      wmspec_resize_drag (surface, edge, device, button, root_x, root_y, timestamp);
++    }
+   else
+-    emulate_resize_drag (surface, edge, device, button, root_x, root_y, timestamp);
++    {
++      gdk_x11_surface_get_root_coords (surface, x, y, &root_x, &root_y);
++      emulate_resize_drag (surface, edge, device, button, root_x, root_y, timestamp);
++    }
+ }
+ 
+ static void
+@@ -4518,13 +4815,17 @@ gdk_x11_toplevel_begin_move (GdkToplevel *toplevel,
+   else
+     direction = _NET_WM_MOVERESIZE_MOVE;
+ 
+-  gdk_x11_surface_get_root_coords (surface, x, y, &root_x, &root_y);
+-
+   /* Avoid EWMH for touch devices */
+   if (_should_perform_ewmh_drag (surface, device))
+-    wmspec_moveresize (surface, direction, device, button, root_x, root_y, timestamp);
++    {
++      gdk_x11_surface_get_device_root_coords (surface, x, y, &root_x, &root_y);
++      wmspec_moveresize (surface, direction, device, button, root_x, root_y, timestamp);
++    }
+   else
+-    emulate_move_drag (surface, device, button, root_x, root_y, timestamp);
++    {
++      gdk_x11_surface_get_root_coords (surface, x, y, &root_x, &root_y);
++      emulate_move_drag (surface, device, button, root_x, root_y, timestamp);
++    }
+ }
+ 
+ static gboolean
+@@ -4663,7 +4964,19 @@ gdk_x11_surface_get_scale (GdkSurface *surface)
+ {
+   GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+ 
+-  return impl->surface_scale;
++  return gdk_x11_scale_to_double (&impl->scale);
++}
++
++static void
++gdk_x11_surface_get_buffer_size (GdkSurface     *surface,
++                                 GdkDrawContext *context,
++                                 guint          *width,
++                                 guint          *height)
++{
++  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++
++  *width = impl->device_geometry.width;
++  *height = impl->device_geometry.height;
+ }
+ 
+ /**
+@@ -4711,10 +5024,11 @@ gdk_x11_surface_set_opaque_region (GdkSurface      *surface,
+         {
+           cairo_rectangle_int_t rect;
+           cairo_region_get_rectangle (region, i, &rect);
+-          data[i*4+0] = rect.x * impl->surface_scale;
+-          data[i*4+1] = rect.y * impl->surface_scale;
+-          data[i*4+2] = rect.width * impl->surface_scale;
+-          data[i*4+3] = rect.height * impl->surface_scale;
++          gdk_x11_scale_rect_to_device (&impl->scale, &rect, &rect);
++          data[i*4+0] = rect.x;
++          data[i*4+1] = rect.y;
++          data[i*4+2] = rect.width;
++          data[i*4+3] = rect.height;
+         }
+     }
+   else
+@@ -4738,7 +5052,6 @@ static gboolean
+ gdk_x11_surface_show_window_menu (GdkSurface *surface,
+                                   GdkEvent   *event)
+ {
+-  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
+   GdkDisplay *display = GDK_SURFACE_DISPLAY (surface);
+   GdkDevice *device;
+   int device_id;
+@@ -4762,7 +5075,7 @@ gdk_x11_surface_show_window_menu (GdkSurface *surface,
+     return FALSE;
+ 
+   gdk_event_get_position (event, &x, &y);
+-  gdk_x11_surface_get_root_coords (surface, x, y, &x_root, &y_root);
++  gdk_x11_surface_get_device_root_coords (surface, x, y, &x_root, &y_root);
+   device = gdk_event_get_device (event);
+   g_object_get (G_OBJECT (device),
+                 "device-id", &device_id,
+@@ -4775,8 +5088,8 @@ gdk_x11_surface_show_window_menu (GdkSurface *surface,
+   xclient.window = GDK_SURFACE_XID (surface);
+   xclient.message_type = gdk_x11_get_xatom_by_name_for_display (display, "_GTK_SHOW_WINDOW_MENU");
+   xclient.data.l[0] = device_id;
+-  xclient.data.l[1] = x_root * impl->surface_scale;
+-  xclient.data.l[2] = y_root * impl->surface_scale;
++  xclient.data.l[1] = x_root;
++  xclient.data.l[2] = y_root;
+   xclient.format = 32;
+ 
+   XSendEvent (GDK_DISPLAY_XDISPLAY (display), GDK_SURFACE_XROOTWIN (surface), False,
+@@ -4806,6 +5119,7 @@ gdk_x11_surface_class_init (GdkX11SurfaceClass *klass)
+   impl_class->destroy_notify = gdk_x11_surface_destroy_notify;
+   impl_class->drag_begin = _gdk_x11_surface_drag_begin;
+   impl_class->get_scale = gdk_x11_surface_get_scale;
++  impl_class->get_buffer_size = gdk_x11_surface_get_buffer_size;
+   impl_class->set_opaque_region = gdk_x11_surface_set_opaque_region;
+   impl_class->request_layout = gdk_x11_surface_request_layout;
+   impl_class->compute_size = gdk_x11_surface_compute_size;
+@@ -4921,6 +5235,8 @@ gdk_x11_popup_constructed (GObject *object)
+ 
+   G_OBJECT_CLASS (gdk_x11_popup_parent_class)->constructed (object);
+ 
++  x11_surface->scale = GDK_X11_SURFACE (surface->parent)->scale;
++
+   gdk_x11_surface_set_type_hint (surface, GDK_SURFACE_TYPE_HINT_MENU);
+ }
+ 
+@@ -5270,6 +5586,14 @@ gdk_x11_toplevel_present (GdkToplevel       *toplevel,
+ 
+   was_mapped = GDK_SURFACE_IS_MAPPED (surface);
+ 
++  if (!was_mapped)
++    {
++      GdkX11Monitor *monitor = gdk_x11_surface_get_monitor (surface);
++
++      if (monitor)
++        gdk_x11_surface_set_scale (surface, &monitor->scale);
++    }
++
+   gdk_x11_surface_unminimize (surface);
+ 
+   g_clear_pointer (&impl->toplevel_layout, gdk_toplevel_layout_unref);
+@@ -5530,7 +5854,7 @@ gdk_x11_toplevel_restore_state (GdkToplevel *toplevel,
+ 
+       if (g_variant_lookup (state, "geometry", "(iiii)", &x, &y, &width, &height))
+         {
+-          x11_surface_move_resize (surface, x, y, width, height);
++          gdk_x11_surface_move_resize (surface, TRUE, x, y, width, height);
+         }
+     }
+ }
+diff --git a/gdk/x11/gdksurface-x11.h b/gdk/x11/gdksurface-x11.h
+index deb05f3..1972d86 100644
+--- a/gdk/x11/gdksurface-x11.h
++++ b/gdk/x11/gdksurface-x11.h
+@@ -25,10 +25,13 @@
+ #pragma once
+ 
+ #include "gdksurfaceprivate.h"
++#include "gdkscale-x11.h"
+ #include "gdkx11surface.h"
+ 
+ #include <X11/Xlib.h>
+ 
++#include "gdkx11monitor.h"
++
+ #ifdef HAVE_XSYNC
+ #include <X11/Xlib.h>
+ #include <X11/extensions/sync.h>
+@@ -63,21 +66,17 @@ struct _GdkX11Surface
+   guint frame_sync_enabled : 1;
+   guint tracking_damage: 1;
+   guint popup_grab : 1;
++  guint viewable : 1;
++  guint was_viewable : 1;
+ 
+-  int surface_scale;
++  GdkX11Scale scale;
+ 
+   int shadow_left;
+   int shadow_right;
+   int shadow_top;
+   int shadow_bottom;
+ 
+-  /* Width and height not divided by surface_scale - this matters in the
+-   * corner-case where the window manager assigns us a size that isn't
+-   * a multiple of surface_scale - for example for a maximized window
+-   * with an odd-sized title-bar.
+-   */
+-  int unscaled_width;
+-  int unscaled_height;
++  GdkRectangle device_geometry;
+ 
+   int last_computed_width;
+   int last_computed_height;
+@@ -99,9 +98,6 @@ struct _GdkX11Surface
+   /* GLXDrawable */ XID glx_drawable;
+   guint32 glx_frame_counter;
+ 
+-  int abs_x;
+-  int abs_y;
+-
+   guint64 map_time;
+ 
+   GList *surface_is_on_monitor;
+@@ -204,8 +200,15 @@ GdkToplevelX11 *_gdk_x11_surface_get_toplevel        (GdkSurface *window);
+ 
+ GdkCursor      *_gdk_x11_surface_get_cursor          (GdkSurface *window);
+ 
+-void            _gdk_x11_surface_set_surface_scale   (GdkSurface *window,
+-                                                      int        scale);
++void            gdk_x11_surface_set_scale            (GdkSurface        *surface,
++                                                      const GdkX11Scale *scale);
++void            gdk_x11_surface_update_scale         (GdkSurface *surface);
++void            gdk_x11_surface_set_viewable         (GdkSurface *surface,
++                                                      gboolean    viewable);
++void            gdk_x11_surface_set_device_position  (GdkSurface *surface,
++                                                      int         x,
++                                                      int         y);
++GdkX11Monitor * gdk_x11_surface_get_monitor          (GdkSurface *surface);
+ gboolean        _gdk_x11_surface_syncs_frames        (GdkSurface *surface);
+ 
+ void            gdk_x11_surface_pre_damage           (GdkSurface *surface);
+diff --git a/gdk/x11/xsettings-client.c b/gdk/x11/xsettings-client.c
+index 68d5a48..67eca34 100644
+--- a/gdk/x11/xsettings-client.c
++++ b/gdk/x11/xsettings-client.c
+@@ -462,7 +462,7 @@ read_settings (GdkX11Screen *x11_screen,
+ 
+   if (!x11_screen->fixed_surface_scale &&
+       gdk_display_get_setting (display, "gdk-window-scaling-factor", &value))
+-    _gdk_x11_screen_set_surface_scale (x11_screen, g_value_get_int (&value));
++    _gdk_x11_screen_set_surface_scale (x11_screen, g_value_get_int (&value), FALSE);
+ 
+   /* XSettings gives us the cursor theme size in physical pixel size,
+    * while we want logical pixel values instead.
