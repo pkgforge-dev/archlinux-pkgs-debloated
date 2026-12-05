@@ -653,7 +653,7 @@ index 5de31f6..214d994 100644
                                               const char   *name,
                                               GValue       *value);
 diff --git a/gdk/x11/gdksurface-x11.c b/gdk/x11/gdksurface-x11.c
-index 212ef0e..667b49a 100644
+index bb8d9a3..87f4a22 100644
 --- a/gdk/x11/gdksurface-x11.c
 +++ b/gdk/x11/gdksurface-x11.c
 @@ -194,12 +194,16 @@ gdk_x11_surface_update_size (GdkX11Surface     *self,
@@ -855,7 +855,7 @@ index 212ef0e..667b49a 100644
  }
  
  static void
-@@ -1946,8 +1954,8 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
+@@ -1960,8 +1968,8 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
                                     GDK_SURFACE_LAYOUT_POPUP_HELPER_DEFAULT,
                                     &final_rect);
  
@@ -866,7 +866,7 @@ index 212ef0e..667b49a 100644
  
    if (final_rect.width != surface->width ||
        final_rect.height != surface->height)
-@@ -2092,13 +2100,16 @@ gdk_x11_surface_set_scale (GdkSurface        *surface,
+@@ -2106,13 +2114,16 @@ gdk_x11_surface_set_scale (GdkSurface        *surface,
    int width, height;
    GList *l;
  
@@ -887,7 +887,7 @@ index 212ef0e..667b49a 100644
      {
        width = gdk_x11_scale_size_from_device (scale, impl->device_geometry.width);
        height = gdk_x11_scale_size_from_device (scale, impl->device_geometry.height);
-@@ -2112,6 +2123,20 @@ gdk_x11_surface_set_scale (GdkSurface        *surface,
+@@ -2126,6 +2137,20 @@ gdk_x11_surface_set_scale (GdkSurface        *surface,
    if (!gdk_x11_surface_update_size (impl, width, height, scale))
      return;
  
@@ -908,7 +908,7 @@ index 212ef0e..667b49a 100644
    toplevel = _gdk_x11_surface_get_toplevel (surface);
    if (toplevel)
      {
-@@ -2193,13 +2218,23 @@ rescaled_surface_stays_on_scale (GdkSurface    *surface,
+@@ -2227,13 +2252,23 @@ rescaled_surface_stays_on_scale (GdkSurface    *surface,
    GdkX11Surface *impl = GDK_X11_SURFACE (surface);
    GdkX11Monitor *rescaled_monitor;
    GdkRectangle rescaled_geometry;
@@ -934,7 +934,7 @@ index 212ef0e..667b49a 100644
  
    rescaled_monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
                                                                   &rescaled_geometry,
-@@ -2207,13 +2242,14 @@ rescaled_surface_stays_on_scale (GdkSurface    *surface,
+@@ -2241,13 +2276,14 @@ rescaled_surface_stays_on_scale (GdkSurface    *surface,
    return rescaled_monitor != NULL && gdk_x11_scale_equal (&rescaled_monitor->scale, &monitor->scale);
  }
  
@@ -952,7 +952,7 @@ index 212ef0e..667b49a 100644
      return;
  
    monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
-@@ -2222,12 +2258,166 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
+@@ -2256,12 +2292,166 @@ gdk_x11_surface_update_scale (GdkSurface *surface)
    if (monitor == NULL || gdk_x11_scale_equal (&monitor->scale, &impl->scale))
      return;
  
@@ -1120,7 +1120,7 @@ index 212ef0e..667b49a 100644
  void
  gdk_x11_surface_set_viewable (GdkSurface *surface,
                                gboolean    viewable)
-@@ -2237,13 +2427,24 @@ gdk_x11_surface_set_viewable (GdkSurface *surface,
+@@ -2271,13 +2461,24 @@ gdk_x11_surface_set_viewable (GdkSurface *surface,
  
    impl->viewable = viewable;
  
@@ -1148,7 +1148,7 @@ index 212ef0e..667b49a 100644
  }
  
  void
-@@ -2667,16 +2868,8 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
+@@ -2701,16 +2902,8 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
    if (geom_mask & GDK_HINT_MIN_SIZE)
      {
        size_hints.flags |= PMinSize;
@@ -1167,7 +1167,7 @@ index 212ef0e..667b49a 100644
      }
  
    if (geom_mask & GDK_HINT_MAX_SIZE)
-@@ -2951,22 +3144,38 @@ gdk_x11_surface_get_geometry (GdkSurface *surface,
+@@ -2985,22 +3178,38 @@ gdk_x11_surface_get_geometry (GdkSurface *surface,
                               int       *height)
  {
    GdkX11Surface *impl;

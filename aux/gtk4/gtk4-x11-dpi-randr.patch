@@ -1445,7 +1445,7 @@ index d6debc0..5de31f6 100644
  gboolean gdk_x11_screen_get_setting         (GdkX11Screen *screen,
                                               const char   *name,
 diff --git a/gdk/x11/gdksurface-x11.c b/gdk/x11/gdksurface-x11.c
-index c58219b..212ef0e 100644
+index c58219b..bb8d9a3 100644
 --- a/gdk/x11/gdksurface-x11.c
 +++ b/gdk/x11/gdksurface-x11.c
 @@ -40,6 +40,7 @@
@@ -2006,7 +2006,7 @@ index c58219b..212ef0e 100644
  }
  
  void
-@@ -1753,6 +1865,34 @@ gdk_x11_surface_move (GdkSurface *surface,
+@@ -1753,6 +1865,48 @@ gdk_x11_surface_move (GdkSurface *surface,
    gdk_x11_surface_move_resize (surface, TRUE, x, y, -1, -1);
  }
  
@@ -2031,6 +2031,20 @@ index c58219b..212ef0e 100644
 +    {
 +      GListModel *monitors = gdk_display_get_monitors (surface->display);
 +      monitor = g_list_model_get_item (monitors, 0);
++
++      /* An empty monitor list gives NULL here, and the caller passes the
++       * result to gdk_x11_monitor_get_device_geometry(), which dereferences
++       * it. gdk_surface_layout_popup_helper() ignores its monitor argument,
++       * so report no monitor and an empty constraint rectangle instead. */
++      if (!monitor)
++        {
++          bounds->x = 0;
++          bounds->y = 0;
++          bounds->width = 0;
++          bounds->height = 0;
++          return NULL;
++        }
++
 +      g_object_unref (monitor);
 +    }
 +
@@ -2041,7 +2055,7 @@ index c58219b..212ef0e 100644
  static void
  gdk_x11_surface_layout_popup (GdkSurface     *surface,
                                int             width,
-@@ -1760,29 +1900,32 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
+@@ -1760,29 +1914,32 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
                                GdkPopupLayout *layout)
  {
    GdkX11Surface *impl = GDK_X11_SURFACE (surface);
@@ -2091,7 +2105,7 @@ index c58219b..212ef0e 100644
  
    gdk_popup_layout_get_shadow_width (layout,
                                       &impl->shadow_left,
-@@ -1797,30 +1940,20 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
+@@ -1797,30 +1954,20 @@ gdk_x11_surface_layout_popup (GdkSurface     *surface,
                                     impl->shadow_right,
                                     impl->shadow_top,
                                     impl->shadow_bottom,
@@ -2127,7 +2141,7 @@ index c58219b..212ef0e 100644
  }
  
  static void
-@@ -1863,6 +1996,7 @@ static void gdk_x11_surface_restack_toplevel (GdkSurface *surface,
+@@ -1863,6 +2010,7 @@ static void gdk_x11_surface_restack_toplevel (GdkSurface *surface,
  void
  gdk_x11_surface_update_popups (GdkSurface *parent)
  {
@@ -2135,7 +2149,7 @@ index c58219b..212ef0e 100644
    GList *l;
  
    for (l = parent->children; l; l = l->next)
-@@ -1874,10 +2008,12 @@ gdk_x11_surface_update_popups (GdkSurface *parent)
+@@ -1874,10 +2022,12 @@ gdk_x11_surface_update_popups (GdkSurface *parent)
        if (GDK_SURFACE_DESTROYED (popup))
          continue;
  
@@ -2151,7 +2165,7 @@ index c58219b..212ef0e 100644
          x11_surface_move (popup, new_x, new_y);
        gdk_x11_surface_restack_toplevel (popup, parent, TRUE);
      }
-@@ -1911,19 +2047,10 @@ void
+@@ -1911,19 +2061,10 @@ void
  gdk_x11_surface_check_monitor (GdkSurface *surface,
                                 GdkMonitor *monitor)
  {
@@ -2173,7 +2187,7 @@ index c58219b..212ef0e 100644
                                             NULL);
  
    gdk_x11_surface_set_is_on_monitor (surface, monitor, is_on_monitor);
-@@ -1945,17 +2072,44 @@ gdk_x11_surface_enter_leave_monitors (GdkSurface *surface)
+@@ -1945,17 +2086,44 @@ gdk_x11_surface_enter_leave_monitors (GdkSurface *surface)
      }
  }
  
@@ -2221,7 +2235,7 @@ index c58219b..212ef0e 100644
      return;
  
    toplevel = _gdk_x11_surface_get_toplevel (surface);
-@@ -1969,23 +2123,129 @@ _gdk_x11_surface_set_surface_scale (GdkSurface *surface,
+@@ -1969,23 +2137,149 @@ _gdk_x11_surface_set_surface_scale (GdkSurface *surface,
                                              geom_mask);
      }
  
@@ -2263,25 +2277,45 @@ index c58219b..212ef0e 100644
 +GdkX11Monitor *
 +gdk_x11_surface_get_monitor (GdkSurface *surface)
 +{
-+  GdkX11Surface *impl = GDK_X11_SURFACE (surface);
++  GHashTable *visited;
++  GdkSurface *current;
 +  GdkX11Monitor *monitor;
 +  Window root;
 +  Window child;
 +  int root_x, root_y;
 +  int win_x, win_y;
-+  unsigned int mask;
++  unsigned int mask = 0;
 +
-+  monitor = gdk_x11_display_get_monitor_at_device_rect (surface->display,
-+                                                        &impl->device_geometry,
-+                                                        gdk_x11_monitor_get_device_geometry);
-+  if (monitor)
-+    return monitor;
++  /* Walk the parent/transient-for chain iteratively. Recursing over it lets a
++   * transient-for cycle (which a client can build through
++   * gdk_toplevel_set_transient_for()) overflow the stack. */
++  visited = g_hash_table_new (g_direct_hash, g_direct_equal);
 +
-+  if (surface->parent)
-+    return gdk_x11_surface_get_monitor (surface->parent);
++  for (current = surface; current != NULL; )
++    {
++      if (g_hash_table_contains (visited, current))
++        break;
 +
-+  if (surface->transient_for)
-+    return gdk_x11_surface_get_monitor (surface->transient_for);
++      g_hash_table_add (visited, current);
++
++      monitor = gdk_x11_display_get_monitor_at_device_rect (current->display,
++                                                            &GDK_X11_SURFACE (current)->device_geometry,
++                                                            gdk_x11_monitor_get_device_geometry);
++      if (monitor)
++        {
++          g_hash_table_unref (visited);
++          return monitor;
++        }
++
++      if (current->parent)
++        current = current->parent;
++      else if (current->transient_for)
++        current = current->transient_for;
++      else
++        current = NULL;
++    }
++
++  g_hash_table_unref (visited);
 +
 +  if (!XQueryPointer (GDK_SURFACE_XDISPLAY (surface),
 +                      GDK_SURFACE_XROOTWIN (surface),
@@ -2359,7 +2393,7 @@ index c58219b..212ef0e 100644
  void
  gdk_x11_surface_raise (GdkSurface *surface)
  {
-@@ -2407,22 +2667,31 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
+@@ -2407,22 +2701,31 @@ gdk_x11_surface_set_geometry_hints (GdkSurface         *surface,
    if (geom_mask & GDK_HINT_MIN_SIZE)
      {
        size_hints.flags |= PMinSize;
@@ -2398,7 +2432,7 @@ index c58219b..212ef0e 100644
      }
  
    /* FIXME: Would it be better to delete this property if
-@@ -2466,15 +2735,15 @@ gdk_surface_get_geometry_hints (GdkSurface      *surface,
+@@ -2466,15 +2769,15 @@ gdk_surface_get_geometry_hints (GdkSurface      *surface,
    if (size_hints->flags & PMinSize)
      {
        *geom_mask |= GDK_HINT_MIN_SIZE;
@@ -2418,7 +2452,7 @@ index c58219b..212ef0e 100644
      }
  
    XFree (size_hints);
-@@ -2682,35 +2951,22 @@ gdk_x11_surface_get_geometry (GdkSurface *surface,
+@@ -2682,35 +2985,22 @@ gdk_x11_surface_get_geometry (GdkSurface *surface,
                               int       *height)
  {
    GdkX11Surface *impl;
@@ -2460,7 +2494,7 @@ index c58219b..212ef0e 100644
      }
  }
  
-@@ -2722,20 +2978,33 @@ gdk_x11_surface_get_root_coords (GdkSurface *surface,
+@@ -2722,20 +3012,33 @@ gdk_x11_surface_get_root_coords (GdkSurface *surface,
  				int       *root_y)
  {
    GdkX11Surface *impl = GDK_X11_SURFACE (surface);
@@ -2504,7 +2538,7 @@ index c58219b..212ef0e 100644
  }
  
  static void
-@@ -2772,18 +3041,15 @@ gdk_x11_surface_get_frame_extents (GdkSurface    *surface,
+@@ -2772,18 +3075,15 @@ gdk_x11_surface_get_frame_extents (GdkSurface    *surface,
    impl = GDK_X11_SURFACE (surface);
  
    /* Refine our fallback answer a bit using local information */
@@ -2526,7 +2560,7 @@ index c58219b..212ef0e 100644
  
    nvroots = 0;
    vroots = NULL;
-@@ -2900,14 +3166,7 @@ gdk_x11_surface_get_frame_extents (GdkSurface    *surface,
+@@ -2900,14 +3200,7 @@ gdk_x11_surface_get_frame_extents (GdkSurface    *surface,
    if (vroots)
      XFree (vroots);
  
@@ -2542,7 +2576,7 @@ index c58219b..212ef0e 100644
    gdk_x11_display_error_trap_pop_ignored (display);
  }
  
-@@ -2955,7 +3214,7 @@ gdk_x11_surface_set_input_region (GdkSurface     *surface,
+@@ -2955,7 +3248,7 @@ gdk_x11_surface_set_input_region (GdkSurface     *surface,
        XRectangle *xrects = NULL;
  
        _gdk_x11_region_get_xrectangles (input_region,
@@ -2551,7 +2585,7 @@ index c58219b..212ef0e 100644
                                         &xrects, &n_rects);
  
        XShapeCombineRectangles (GDK_SURFACE_XDISPLAY (surface),
-@@ -3487,13 +3746,12 @@ static void
+@@ -3487,13 +3780,12 @@ static void
  gdk_x11_surface_fullscreen_on_monitor (GdkSurface  *surface,
                                        GdkMonitor *monitor)
  {
@@ -2567,7 +2601,7 @@ index c58219b..212ef0e 100644
  
    surface->fullscreen_mode = GDK_FULLSCREEN_ON_CURRENT_MONITOR;
    g_object_notify (G_OBJECT (surface), "fullscreen-mode");
-@@ -3847,7 +4105,6 @@ wmspec_send_message (GdkDisplay *display,
+@@ -3847,7 +4139,6 @@ wmspec_send_message (GdkDisplay *display,
                       int         action,
                       int         button)
  {
@@ -2575,7 +2609,7 @@ index c58219b..212ef0e 100644
    XClientMessageEvent xclient;
  
    memset (&xclient, 0, sizeof (xclient));
-@@ -3856,8 +4113,8 @@ wmspec_send_message (GdkDisplay *display,
+@@ -3856,8 +4147,8 @@ wmspec_send_message (GdkDisplay *display,
    xclient.message_type =
      gdk_x11_get_xatom_by_name_for_display (display, "_NET_WM_MOVERESIZE");
    xclient.format = 32;
@@ -2586,7 +2620,7 @@ index c58219b..212ef0e 100644
    xclient.data.l[2] = action;
    xclient.data.l[3] = button;
    xclient.data.l[4] = 1;  /* source indication */
-@@ -4219,6 +4476,7 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+@@ -4219,6 +4510,7 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
    GdkDisplay *display = gdk_x11_lookup_xdisplay (event->xany.display);
    MoveResizeData *mv_resize = get_move_resize_data (display, FALSE);
    GdkX11Surface *impl;
@@ -2594,7 +2628,7 @@ index c58219b..212ef0e 100644
  
    if (!mv_resize || !mv_resize->moveresize_surface)
      {
-@@ -4227,6 +4485,7 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+@@ -4227,6 +4519,7 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
      }
  
    impl = GDK_X11_SURFACE (mv_resize->moveresize_surface);
@@ -2602,7 +2636,7 @@ index c58219b..212ef0e 100644
  
    if (mv_resize->moveresize_button != 0)
      button_mask = GDK_BUTTON1_MASK << (mv_resize->moveresize_button - 1);
-@@ -4248,8 +4507,8 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+@@ -4248,8 +4541,8 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
          break;
  
        update_pos (mv_resize,
@@ -2613,7 +2647,7 @@ index c58219b..212ef0e 100644
  
        /* This should never be triggered in normal cases, but in the
         * case where the drag started without an implicit grab being
-@@ -4260,22 +4519,22 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+@@ -4260,22 +4553,22 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
        if ((event->xmotion.state & button_mask) == 0)
          {
            check_maximize (mv_resize,
@@ -2642,7 +2676,7 @@ index c58219b..212ef0e 100644
            finish_drag (mv_resize);
          }
        break;
-@@ -4289,24 +4548,24 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
+@@ -4289,24 +4582,24 @@ _gdk_x11_moveresize_handle_event (const XEvent *event)
          switch (ev->evtype)
            {
            case XI_Motion:
@@ -2673,7 +2707,7 @@ index c58219b..212ef0e 100644
                  finish_drag (mv_resize);
                }
              break;
-@@ -4489,13 +4748,17 @@ gdk_x11_toplevel_begin_resize (GdkToplevel    *toplevel,
+@@ -4489,13 +4782,17 @@ gdk_x11_toplevel_begin_resize (GdkToplevel    *toplevel,
    if (GDK_SURFACE_DESTROYED (surface))
      return;
  
@@ -2695,7 +2729,7 @@ index c58219b..212ef0e 100644
  }
  
  static void
-@@ -4518,13 +4781,17 @@ gdk_x11_toplevel_begin_move (GdkToplevel *toplevel,
+@@ -4518,13 +4815,17 @@ gdk_x11_toplevel_begin_move (GdkToplevel *toplevel,
    else
      direction = _NET_WM_MOVERESIZE_MOVE;
  
@@ -2717,7 +2751,7 @@ index c58219b..212ef0e 100644
  }
  
  static gboolean
-@@ -4663,7 +4930,19 @@ gdk_x11_surface_get_scale (GdkSurface *surface)
+@@ -4663,7 +4964,19 @@ gdk_x11_surface_get_scale (GdkSurface *surface)
  {
    GdkX11Surface *impl = GDK_X11_SURFACE (surface);
  
@@ -2738,7 +2772,7 @@ index c58219b..212ef0e 100644
  }
  
  /**
-@@ -4711,10 +4990,11 @@ gdk_x11_surface_set_opaque_region (GdkSurface      *surface,
+@@ -4711,10 +5024,11 @@ gdk_x11_surface_set_opaque_region (GdkSurface      *surface,
          {
            cairo_rectangle_int_t rect;
            cairo_region_get_rectangle (region, i, &rect);
@@ -2754,7 +2788,7 @@ index c58219b..212ef0e 100644
          }
      }
    else
-@@ -4738,7 +5018,6 @@ static gboolean
+@@ -4738,7 +5052,6 @@ static gboolean
  gdk_x11_surface_show_window_menu (GdkSurface *surface,
                                    GdkEvent   *event)
  {
@@ -2762,7 +2796,7 @@ index c58219b..212ef0e 100644
    GdkDisplay *display = GDK_SURFACE_DISPLAY (surface);
    GdkDevice *device;
    int device_id;
-@@ -4762,7 +5041,7 @@ gdk_x11_surface_show_window_menu (GdkSurface *surface,
+@@ -4762,7 +5075,7 @@ gdk_x11_surface_show_window_menu (GdkSurface *surface,
      return FALSE;
  
    gdk_event_get_position (event, &x, &y);
@@ -2771,7 +2805,7 @@ index c58219b..212ef0e 100644
    device = gdk_event_get_device (event);
    g_object_get (G_OBJECT (device),
                  "device-id", &device_id,
-@@ -4775,8 +5054,8 @@ gdk_x11_surface_show_window_menu (GdkSurface *surface,
+@@ -4775,8 +5088,8 @@ gdk_x11_surface_show_window_menu (GdkSurface *surface,
    xclient.window = GDK_SURFACE_XID (surface);
    xclient.message_type = gdk_x11_get_xatom_by_name_for_display (display, "_GTK_SHOW_WINDOW_MENU");
    xclient.data.l[0] = device_id;
@@ -2782,7 +2816,7 @@ index c58219b..212ef0e 100644
    xclient.format = 32;
  
    XSendEvent (GDK_DISPLAY_XDISPLAY (display), GDK_SURFACE_XROOTWIN (surface), False,
-@@ -4806,6 +5085,7 @@ gdk_x11_surface_class_init (GdkX11SurfaceClass *klass)
+@@ -4806,6 +5119,7 @@ gdk_x11_surface_class_init (GdkX11SurfaceClass *klass)
    impl_class->destroy_notify = gdk_x11_surface_destroy_notify;
    impl_class->drag_begin = _gdk_x11_surface_drag_begin;
    impl_class->get_scale = gdk_x11_surface_get_scale;
@@ -2790,7 +2824,7 @@ index c58219b..212ef0e 100644
    impl_class->set_opaque_region = gdk_x11_surface_set_opaque_region;
    impl_class->request_layout = gdk_x11_surface_request_layout;
    impl_class->compute_size = gdk_x11_surface_compute_size;
-@@ -4921,6 +5201,8 @@ gdk_x11_popup_constructed (GObject *object)
+@@ -4921,6 +5235,8 @@ gdk_x11_popup_constructed (GObject *object)
  
    G_OBJECT_CLASS (gdk_x11_popup_parent_class)->constructed (object);
  
@@ -2799,7 +2833,7 @@ index c58219b..212ef0e 100644
    gdk_x11_surface_set_type_hint (surface, GDK_SURFACE_TYPE_HINT_MENU);
  }
  
-@@ -5270,6 +5552,14 @@ gdk_x11_toplevel_present (GdkToplevel       *toplevel,
+@@ -5270,6 +5586,14 @@ gdk_x11_toplevel_present (GdkToplevel       *toplevel,
  
    was_mapped = GDK_SURFACE_IS_MAPPED (surface);
  
@@ -2814,7 +2848,7 @@ index c58219b..212ef0e 100644
    gdk_x11_surface_unminimize (surface);
  
    g_clear_pointer (&impl->toplevel_layout, gdk_toplevel_layout_unref);
-@@ -5530,7 +5820,7 @@ gdk_x11_toplevel_restore_state (GdkToplevel *toplevel,
+@@ -5530,7 +5854,7 @@ gdk_x11_toplevel_restore_state (GdkToplevel *toplevel,
  
        if (g_variant_lookup (state, "geometry", "(iiii)", &x, &y, &width, &height))
          {
